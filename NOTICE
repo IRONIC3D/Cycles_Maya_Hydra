@@ -1,0 +1,12 @@
+Cycles for Maya 2027 (hdCycles)
+Copyright 2026 Iyad Horani (IRONIC3D)
+
+This product includes software and patches derived from:
+- Blender Cycles (https://projects.blender.org/blender/cycles) — Apache License 2.0
+- OpenUSD (https://github.com/PixarAnimationStudios/OpenUSD) — Modified Apache License 2.0
+- Autodesk maya-hydra (https://github.com/Autodesk/maya-hydra) — Apache License 2.0
+
+Prebuilt release packages may additionally bundle third-party runtime libraries
+(Intel Embree, OpenImageDenoise, OpenColorIO, OpenVDB, OpenPGL, libepoxy, pugixml,
+zstd, zlib, fmt, pystring, pthreads4w), each distributed under its respective
+permissive open-source license.

@@ -69,3 +69,7 @@ To refresh the patch and sync scripts before committing:
 ```powershell
 .\scripts\sync_repo.ps1
 ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for upstream attributions (Blender Cycles, OpenUSD, Autodesk maya-hydra).
