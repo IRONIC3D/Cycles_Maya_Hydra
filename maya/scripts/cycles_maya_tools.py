@@ -1,0 +1,429 @@
+"""Helper utilities for Cycles (hdCycles) in Maya 2027."""
+
+import os
+import urllib.parse
+import maya.cmds as cmds
+import maya.mel as mel
+
+
+HYDRA_RENDERER_ID = "HdCyclesPlugin"
+HYDRA_OVERRIDE_NAME = "mayaHydraRenderOverride_HdCyclesPlugin"
+
+SKY_MODELS = [
+    ("Multiple Scattering (Nishita)", "multiple_scattering"),
+    ("Single Scattering (Nishita)", "single_scattering"),
+    ("Hosek-Wilkie", "hosek_wilkie"),
+    ("Preetham", "preetham"),
+]
+
+
+def _build_sky_uri(sky_type="multiple_scattering", sun_disc=True, sun_size=0.545,
+                   sun_intensity=1.0, sun_elevation=25.0, sun_rotation=45.0,
+                   altitude=100.0, air_density=1.0, aerosol_density=1.0, ozone_density=1.0):
+    return (
+        f"cycles:sky?type={sky_type}"
+        f"&sun_disc={1 if sun_disc else 0}"
+        f"&sun_size={float(sun_size)}"
+        f"&sun_intensity={float(sun_intensity)}"
+        f"&elevation={float(sun_elevation)}"
+        f"&rotation={float(sun_rotation)}"
+        f"&altitude={float(altitude)}"
+        f"&air={float(air_density)}"
+        f"&aerosol={float(aerosol_density)}"
+        f"&ozone={float(ozone_density)}"
+    )
+
+
+def _parse_sky_uri(uri):
+    params = {
+        "type": "multiple_scattering",
+        "sun_disc": True,
+        "sun_size": 0.545,
+        "sun_intensity": 1.0,
+        "elevation": 25.0,
+        "rotation": 45.0,
+        "altitude": 100.0,
+        "air": 1.0,
+        "aerosol": 1.0,
+        "ozone": 1.0,
+    }
+    if uri and uri.startswith("cycles:sky?"):
+        q = urllib.parse.parse_qs(uri.split("?", 1)[1])
+        if "type" in q:
+            params["type"] = q["type"][0]
+        if "sun_disc" in q:
+            params["sun_disc"] = q["sun_disc"][0] in ("1", "true", "True")
+        for k in ("sun_size", "sun_intensity", "elevation", "rotation", "altitude", "air", "aerosol", "ozone"):
+            if k in q:
+                try:
+                    params[k] = float(q[k][0])
+                except ValueError:
+                    pass
+    return params
+
+
+def _find_stage_and_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky", create_stage=True):
+    import mayaUsd.ufe
+    proxies = cmds.ls(type="mayaUsdProxyShape", long=True) or []
+    if stage_proxy:
+        stage_proxy = cmds.ls(stage_proxy, long=True)[0]
+    elif proxies:
+        stage_proxy = proxies[0]
+    elif create_stage:
+        xform = cmds.createNode("transform", name="cyclesSkyStage")
+        stage_proxy = cmds.ls(
+            cmds.createNode("mayaUsdProxyShape", name="cyclesSkyStageShape", parent=xform),
+            long=True,
+        )[0]
+    else:
+        return None, None
+    stage = mayaUsd.ufe.getStage(stage_proxy)
+    return stage_proxy, stage
+
+
+def _unique_prim_path(stage, base_path):
+    if not stage.GetPrimAtPath(base_path).IsValid():
+        return base_path
+    idx = 1
+    while stage.GetPrimAtPath(f"{base_path}{idx}").IsValid():
+        idx += 1
+    return f"{base_path}{idx}"
+
+
+def _active_model_panel():
+    panel = cmds.getPanel(withFocus=True)
+    if panel and cmds.getPanel(typeOf=panel) == "modelPanel":
+        return panel
+    panels = cmds.getPanel(type="modelPanel") or []
+    for p in panels:
+        if cmds.modelEditor(p, q=True, activeView=True):
+            return p
+    return panels[0] if panels else None
+
+
+def activate_cycles_viewport(panel=None):
+    """Switch the active (or specified) viewport to Hydra Cycles."""
+    panel = panel or _active_model_panel()
+    if not panel:
+        cmds.warning("[hdCycles] No modelPanel found.")
+        return False
+    if not cmds.pluginInfo("mayaHydra", q=True, loaded=True):
+        try:
+            cmds.loadPlugin("mayaHydra")
+        except Exception as exc:
+            cmds.warning(f"[hdCycles] Could not load mayaHydra plugin: {exc}")
+            return False
+    cmds.modelEditor(panel, e=True, rendererOverrideName=HYDRA_OVERRIDE_NAME)
+    cmds.refresh(f=True)
+    return True
+
+
+def activate_viewport2(panel=None):
+    """Switch the active (or specified) viewport back to Viewport 2.0."""
+    panel = panel or _active_model_panel()
+    if not panel:
+        return False
+    cmds.modelEditor(panel, e=True, rendererOverrideName="")
+    cmds.refresh(f=True)
+    return True
+
+
+def toggle_cycles_viewport(panel=None):
+    """Toggle active viewport between Hydra Cycles and Viewport 2.0."""
+    panel = panel or _active_model_panel()
+    if not panel:
+        return False
+    cur = cmds.modelEditor(panel, q=True, rendererOverrideName=True)
+    if cur == HYDRA_OVERRIDE_NAME:
+        return activate_viewport2(panel)
+    return activate_cycles_viewport(panel)
+
+
+def create_physical_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky",
+                        sun_elevation=25.0, sun_rotation=45.0,
+                        sun_intensity=1.0, sun_size=0.545, sun_disc=True,
+                        altitude=100.0, air_density=1.0, aerosol_density=1.0,
+                        ozone_density=1.0, sky_type="multiple_scattering",
+                        exposure=-2.0, intensity=0.25):
+    """Create or update a UsdLuxDomeLight for Cycles' Physical Sky & Sun."""
+    from pxr import UsdLux, Sdf
+
+    stage_proxy, stage = _find_stage_and_sky(stage_proxy, prim_path, create_stage=True)
+    if stage is None:
+        raise RuntimeError(f"Could not get USD stage from {stage_proxy}")
+
+    dome = UsdLux.DomeLight.Define(stage, prim_path)
+    dome.CreateIntensityAttr().Set(float(intensity))
+    dome.CreateExposureAttr().Set(float(exposure))
+
+    uri = _build_sky_uri(
+        sky_type=sky_type,
+        sun_disc=sun_disc,
+        sun_size=sun_size,
+        sun_intensity=sun_intensity,
+        sun_elevation=sun_elevation,
+        sun_rotation=sun_rotation,
+        altitude=altitude,
+        air_density=air_density,
+        aerosol_density=aerosol_density,
+        ozone_density=ozone_density,
+    )
+    dome.CreateTextureFileAttr().Set(Sdf.AssetPath(uri))
+    return dome
+
+
+def update_physical_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky", **kwargs):
+    """Update an existing Cycles Physical Sky DomeLight's parameters live."""
+    return create_physical_sky(stage_proxy=stage_proxy, prim_path=prim_path, **kwargs)
+
+
+def create_hdri_dome_light(file_path=None, stage_proxy=None, intensity=1.0, exposure=0.0):
+    """Create a UsdLuxDomeLight with an HDRI/EXR environment map."""
+    from pxr import UsdLux, Sdf
+
+    if not file_path:
+        picked = cmds.fileDialog2(
+            fileMode=1,
+            caption="Select HDRI / EXR Environment Map",
+            fileFilter="HDR Images (*.exr *.hdr *.tx *.png *.jpg);;All Files (*.*)",
+        )
+        if not picked:
+            return None
+        file_path = picked[0]
+
+    stage_proxy, stage = _find_stage_and_sky(stage_proxy, create_stage=True)
+    prim_path = _unique_prim_path(stage, "/CyclesHDRIDome")
+    dome = UsdLux.DomeLight.Define(stage, prim_path)
+    dome.CreateIntensityAttr().Set(float(intensity))
+    dome.CreateExposureAttr().Set(float(exposure))
+    dome.CreateTextureFileAttr().Set(Sdf.AssetPath(file_path))
+    print(f"[hdCycles] Created HDRI DomeLight at {prim_path}: {file_path}")
+    return dome
+
+
+def create_rect_light(stage_proxy=None, width=2.0, height=2.0, intensity=10.0, exposure=0.0):
+    """Create a USD RectLight (Area Light) positioned above the origin."""
+    from pxr import UsdLux, UsdGeom, Gf
+
+    stage_proxy, stage = _find_stage_and_sky(stage_proxy, create_stage=True)
+    prim_path = _unique_prim_path(stage, "/CyclesAreaLight")
+    light = UsdLux.RectLight.Define(stage, prim_path)
+    light.CreateWidthAttr().Set(float(width))
+    light.CreateHeightAttr().Set(float(height))
+    light.CreateIntensityAttr().Set(float(intensity))
+    light.CreateExposureAttr().Set(float(exposure))
+    xf = UsdGeom.Xformable(light.GetPrim())
+    xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 5.0, 5.0))
+    xf.AddRotateXYZOp().Set(Gf.Vec3f(-45.0, 0.0, 0.0))
+    print(f"[hdCycles] Created RectLight at {prim_path}")
+    return light
+
+
+def create_sphere_light(stage_proxy=None, radius=0.5, intensity=50.0, exposure=0.0):
+    """Create a USD SphereLight positioned above the origin."""
+    from pxr import UsdLux, UsdGeom, Gf
+
+    stage_proxy, stage = _find_stage_and_sky(stage_proxy, create_stage=True)
+    prim_path = _unique_prim_path(stage, "/CyclesSphereLight")
+    light = UsdLux.SphereLight.Define(stage, prim_path)
+    light.CreateRadiusAttr().Set(float(radius))
+    light.CreateIntensityAttr().Set(float(intensity))
+    light.CreateExposureAttr().Set(float(exposure))
+    xf = UsdGeom.Xformable(light.GetPrim())
+    xf.AddTranslateOp().Set(Gf.Vec3d(3.0, 4.0, 3.0))
+    print(f"[hdCycles] Created SphereLight at {prim_path}")
+    return light
+
+
+def create_distant_light(stage_proxy=None, angle=0.53, intensity=3.0, exposure=0.0):
+    """Create a USD DistantLight (Sun) angled downward."""
+    from pxr import UsdLux, UsdGeom, Gf
+
+    stage_proxy, stage = _find_stage_and_sky(stage_proxy, create_stage=True)
+    prim_path = _unique_prim_path(stage, "/CyclesSunLight")
+    light = UsdLux.DistantLight.Define(stage, prim_path)
+    light.CreateAngleAttr().Set(float(angle))
+    light.CreateIntensityAttr().Set(float(intensity))
+    light.CreateExposureAttr().Set(float(exposure))
+    xf = UsdGeom.Xformable(light.GetPrim())
+    xf.AddRotateXYZOp().Set(Gf.Vec3f(-45.0, 35.0, 0.0))
+    print(f"[hdCycles] Created DistantLight at {prim_path}")
+    return light
+
+
+def set_device(device="OPTIX", refresh_viewport=True):
+    """Switch Cycles compute device ('OPTIX', 'CUDA', or 'CPU')."""
+    device = device.upper()
+    os.environ["CYCLES_DEVICE"] = device
+    print(f"[hdCycles] Set CYCLES_DEVICE = {device}")
+    if refresh_viewport:
+        for panel in cmds.getPanel(type="modelPanel") or []:
+            override = cmds.modelEditor(panel, q=True, rendererOverrideName=True)
+            if override == HYDRA_OVERRIDE_NAME:
+                cmds.modelEditor(panel, e=True, rendererOverrideName="")
+                cmds.refresh(f=True)
+                cmds.modelEditor(panel, e=True, rendererOverrideName=override)
+                cmds.refresh(f=True)
+
+
+# --- Render Settings helpers (backed by mayaHydra defaultRenderGlobals) ---
+
+def ensure_render_globals():
+    """Ensure mayaHydra has created Cycles render setting attributes on defaultRenderGlobals."""
+    if not cmds.pluginInfo("mayaHydra", q=True, loaded=True):
+        try:
+            cmds.loadPlugin("mayaHydra")
+        except Exception:
+            return False
+    try:
+        mel.eval(f'mayaHydra -createRenderGlobals -r "{HYDRA_RENDERER_ID}" -userDefaults;')
+        return True
+    except Exception as exc:
+        cmds.warning(f"[hdCycles] Could not initialize Hydra render globals: {exc}")
+        return False
+
+
+def find_render_setting_attr(setting_key):
+    """Find the Maya attribute name on defaultRenderGlobals for a Cycles Hydra setting key.
+
+    Example keys: 'cycles:samples', 'cycles:time_limit', 'cycles:integrator:use_denoise'.
+    """
+    ud_attrs = cmds.listAttr("defaultRenderGlobals", userDefined=True) or []
+    if not ud_attrs:
+        ensure_render_globals()
+        ud_attrs = cmds.listAttr("defaultRenderGlobals", userDefined=True) or []
+
+    # Exact / escaped matches (mayaHydra escapes ':' as '_mtohc_' or '_')
+    escaped_mtohc = setting_key.replace(":", "_mtohc_")
+    escaped_under = setting_key.replace(":", "_")
+    leaf = setting_key.split(":")[-1]
+
+    candidates = [
+        setting_key,
+        escaped_mtohc,
+        f"{HYDRA_RENDERER_ID}_{escaped_mtohc}",
+        f"{HYDRA_RENDERER_ID}_{escaped_under}",
+        escaped_under,
+    ]
+    for cand in candidates:
+        if cand in ud_attrs:
+            return cand
+
+    # Substring match preferring attrs containing both cycles/integrator and the leaf name
+    parts = [p for p in setting_key.split(":") if p]
+    for attr in ud_attrs:
+        if attr.endswith(leaf) and all(p in attr for p in parts):
+            return attr
+    for attr in ud_attrs:
+        if attr.endswith("_" + leaf) or attr == leaf:
+            return attr
+    return None
+
+
+def get_render_setting(setting_key, default=None):
+    """Read a Cycles render setting from defaultRenderGlobals."""
+    attr = find_render_setting_attr(setting_key)
+    if not attr:
+        return default
+    try:
+        plug = f"defaultRenderGlobals.{attr}"
+        atype = cmds.getAttr(plug, type=True)
+        if atype == "enum":
+            return cmds.getAttr(plug, asString=True)
+        return cmds.getAttr(plug)
+    except Exception:
+        return default
+
+
+def set_render_setting(setting_key, value, refresh=True):
+    """Set a Cycles render setting on defaultRenderGlobals and push it live to HdCycles."""
+    attr = find_render_setting_attr(setting_key)
+    if not attr:
+        ensure_render_globals()
+        attr = find_render_setting_attr(setting_key)
+    if not attr:
+        cmds.warning(f"[hdCycles] Render setting attribute not found for '{setting_key}'. "
+                     f"Activate Hydra Cycles in a viewport once and try again.")
+        return False
+
+    plug = f"defaultRenderGlobals.{attr}"
+    atype = cmds.getAttr(plug, type=True)
+    try:
+        if atype == "string":
+            cmds.setAttr(plug, str(value), type="string")
+        elif atype == "bool":
+            cmds.setAttr(plug, bool(value))
+        elif atype in ("long", "short", "byte"):
+            cmds.setAttr(plug, int(value))
+        elif atype == "enum":
+            if isinstance(value, str):
+                fields = cmds.attributeQuery(attr, node="defaultRenderGlobals", listEnum=True) or []
+                names = fields[0].split(":") if fields else []
+                idx = names.index(value) if value in names else 0
+                cmds.setAttr(plug, idx)
+            else:
+                cmds.setAttr(plug, int(value))
+        else:
+            cmds.setAttr(plug, float(value))
+    except Exception as exc:
+        cmds.warning(f"[hdCycles] Failed setting {plug} = {value!r}: {exc}")
+        return False
+
+    try:
+        mel.eval(f'mayaHydra -r "{HYDRA_RENDERER_ID}" -updateRenderGlobals "{attr}";')
+    except Exception:
+        pass
+    if refresh:
+        cmds.refresh(f=True)
+    return True
+
+
+def toggle_denoiser():
+    """Toggle Cycles denoiser on/off live."""
+    ensure_render_globals()
+    cur = bool(get_render_setting("cycles:integrator:use_denoise", False))
+    new_val = not cur
+    if set_render_setting("cycles:integrator:use_denoise", new_val):
+        state = "ON" if new_val else "OFF"
+        cmds.inViewMessage(amg=f"Cycles Denoiser: <hl>{state}</hl>", pos="topCenter", fade=True)
+    return new_val
+
+
+def open_native_hydra_options():
+    """Open Maya's built-in mayaHydra Cycles options dialog."""
+    ensure_render_globals()
+    try:
+        mel.eval(f'{HYDRA_OVERRIDE_NAME}OptionsWindow();')
+    except Exception:
+        try:
+            mel.eval(f'mayaHydra -createRenderGlobals -r "{HYDRA_RENDERER_ID}" -userDefaults;')
+            cmds.warning("[hdCycles] Activate '(Technology Preview) Hydra Cycles' in a viewport first to open native Hydra options.")
+        except Exception as exc:
+            cmds.warning(f"[hdCycles] {exc}")
+
+
+# --- Convenience UI entry points (delegated to cycles_maya_ui) ---
+
+def show_sky_ui(prim_path="/CyclesPhysicalSky"):
+    import cycles_maya_ui
+    return cycles_maya_ui.show_sky_ui(prim_path=prim_path)
+
+
+def show_render_settings_ui():
+    import cycles_maya_ui
+    return cycles_maya_ui.show_render_settings_ui()
+
+
+def install_menu():
+    import cycles_maya_ui
+    return cycles_maya_ui.install_menu()
+
+
+def install_shelf(rebuild=False):
+    import cycles_maya_ui
+    return cycles_maya_ui.install_shelf(rebuild=rebuild)
+
+
+def install_ui(rebuild_shelf=False):
+    import cycles_maya_ui
+    return cycles_maya_ui.install_ui(rebuild_shelf=rebuild_shelf)

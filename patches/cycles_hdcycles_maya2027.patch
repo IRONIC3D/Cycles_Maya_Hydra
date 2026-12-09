@@ -1,0 +1,3033 @@
+diff --git a/src/cmake/external_libs.cmake b/src/cmake/external_libs.cmake
+index 5b5ae3572..dd16729f3 100644
+--- a/src/cmake/external_libs.cmake
++++ b/src/cmake/external_libs.cmake
+@@ -25,6 +25,9 @@ endif()
+ if(WITH_USD)
+   if(HOUDINI_ROOT)
+     find_package(USDHoudini)
++  elseif(MAYA_USD_ROOT)
++    find_package(OpenGL)
++    find_package(USDMaya)
+   elseif(PXR_ROOT)
+     find_package(OpenGL)
+     find_package(USDPixar)
+@@ -191,7 +194,7 @@ set(CMAKE_FIND_FRAMEWORK NEVER)
+ ###########################################################################
+ 
+ if(WITH_USD)
+-  if(NOT HOUDINI_FOUND AND NOT PXR_ROOT)
++  if(NOT HOUDINI_FOUND AND NOT MAYA_FOUND AND NOT PXR_ROOT)
+     find_package(USD)
+     add_bundled_libraries(usd/lib)
+   endif()
+@@ -210,7 +213,7 @@ if(WITH_USD)
+         optimized ${PYTHON_ROOT_DIR}/${PYTHON_VERSION_NO_DOTS}/libs/python${PYTHON_VERSION_NO_DOTS}.lib
+         debug ${PYTHON_ROOT_DIR}/${PYTHON_VERSION_NO_DOTS}/libs/python${PYTHON_VERSION_NO_DOTS}_d.lib)
+       link_directories(${PYTHON_ROOT_DIR}/${PYTHON_VERSION_NO_DOTS}/libs)
+-      if(NOT HOUDINI_FOUND AND NOT PXR_ROOT)
++      if(NOT HOUDINI_FOUND AND NOT MAYA_FOUND AND NOT PXR_ROOT)
+         add_bundled_libraries(python/${PYTHON_VERSION_NO_DOTS}/bin)
+       endif()
+     else()
+@@ -648,11 +651,15 @@ endif()
+ ###########################################################################
+ 
+ if(WITH_CYCLES_ALEMBIC)
+-  if(MSVC AND EXISTS ${_cycles_lib_dir})
+-    set(ALEMBIC_INCLUDE_DIRS ${_cycles_lib_dir}/alembic/include)
+-    set(ALEMBIC_LIBRARIES
+-      optimized ${_cycles_lib_dir}/alembic/lib/Alembic.lib
+-      debug ${_cycles_lib_dir}/alembic/lib/Alembic_d.lib)
++  if(MSVC AND EXISTS "${ALEMBIC_ROOT_DIR}/lib/Alembic.lib")
++    set(ALEMBIC_INCLUDE_DIRS "${ALEMBIC_ROOT_DIR}/include")
++    if(EXISTS "${ALEMBIC_ROOT_DIR}/lib/Alembic_d.lib")
++      set(ALEMBIC_LIBRARIES
++        optimized "${ALEMBIC_ROOT_DIR}/lib/Alembic.lib"
++        debug "${ALEMBIC_ROOT_DIR}/lib/Alembic_d.lib")
++    else()
++      set(ALEMBIC_LIBRARIES "${ALEMBIC_ROOT_DIR}/lib/Alembic.lib")
++    endif()
+   else()
+     find_package(Alembic REQUIRED)
+   endif()
+@@ -664,7 +671,7 @@ endif()
+ # MaterialX
+ ###########################################################################
+ 
+-if(WITH_USD AND NOT HOUDINI_FOUND)
++if(WITH_USD AND NOT HOUDINI_FOUND AND NOT MAYA_FOUND)
+   if(WIN32)
+     add_bundled_libraries(vulkan/bin)
+   elseif(UNIX AND NOT APPLE)
+diff --git a/src/hydra/camera.cpp b/src/hydra/camera.cpp
+index 81fa2ebc3..5554c4b18 100644
+--- a/src/hydra/camera.cpp
++++ b/src/hydra/camera.cpp
+@@ -94,8 +94,10 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
+   }
+ 
+   if (*dirtyBits & DirtyBits::DirtyWindowPolicy) {
+-    /* The window policy is not part of the camera schema; it lives on the
+-     * legacy data source. Leave the default of `CameraUtilFit`. */
++    const VtValue wpVal = sceneDelegate->Get(id, HdCameraTokens->windowPolicy);
++    if (wpVal.IsHolding<CameraUtilConformWindowPolicy>()) {
++      _windowPolicy = wpVal.UncheckedGet<CameraUtilConformWindowPolicy>();
++    }
+   }
+ 
+   if (*dirtyBits & DirtyBits::DirtyClipPlanes) {
+@@ -183,6 +185,65 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam, Camera *cam
+   cam->set_motion(motion);
+ }
+ 
++void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
++                                         const GfMatrix4d &worldToViewMatrix,
++                                         const GfMatrix4d &projectionMatrix,
++                                         Camera *cam) const
++{
++  const float width = cam->get_full_width();
++  const float height = cam->get_full_height();
++
++  GfCamera data;
++  data.SetFromViewAndProjectionMatrix(worldToViewMatrix, projectionMatrix);
++  CameraUtilConformWindow(&data, CameraUtilFit, width / height);
++
++  if (data.GetProjection() == GfCamera::Orthographic) {
++    cam->set_camera_type(CAMERA_ORTHOGRAPHIC);
++  }
++  else {
++    cam->set_camera_type(CAMERA_PERSPECTIVE);
++  }
++
++  const float metersPerUnit = static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
++
++  auto viewplane = data.GetFrustum().GetWindow();
++  if (data.GetProjection() == GfCamera::Perspective) {
++    viewplane *= 2.0 / viewplane.GetSize()[1];  // Normalize viewplane
++    cam->set_fov(GfDegreesToRadians(data.GetFieldOfView(GfCamera::FOVVertical)));
++  }
++
++  /* Set each camera socket ONCE (using HdCamera's physical sensor/DOF and RenderPassState's
++   * exact conformed frustum) so unmodified frames do NOT flip socket values and trigger
++   * infinite session resets! */
++  cam->set_sensorwidth(_data.GetHorizontalAperture() * GfCamera::APERTURE_UNIT * metersPerUnit);
++  cam->set_sensorheight(_data.GetVerticalAperture() * GfCamera::APERTURE_UNIT * metersPerUnit);
++
++  cam->set_nearclip(data.GetClippingRange().GetMin());
++  cam->set_farclip(data.GetClippingRange().GetMax());
++
++  cam->set_viewplane_left(viewplane.GetMin()[0]);
++  cam->set_viewplane_right(viewplane.GetMax()[0]);
++  cam->set_viewplane_bottom(viewplane.GetMin()[1]);
++  cam->set_viewplane_top(viewplane.GetMax()[1]);
++
++  if (_data.GetFStop() != 0.0f) {
++    const float focalLength = _data.GetFocalLength() * GfCamera::FOCAL_LENGTH_UNIT;
++    cam->set_focaldistance(_data.GetFocusDistance());
++    cam->set_aperturesize(focalLength / (2.0f * _data.GetFStop()));
++  }
++  else {
++    cam->set_aperturesize(0.0f);
++  }
++
++  cam->set_matrix(convert_camera_transform(data.GetTransform()));
++
++  array<Transform> motion(_transformSamples.count);
++  for (size_t i = 0; i < _transformSamples.count; ++i) {
++    motion[i] = convert_camera_transform(_transformSamples.values[i]);
++  }
++  cam->set_motion(motion);
++}
++
+ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
+                                          const GfCamera &dataUnconformedWindow,
+                                          CameraUtilConformWindowPolicy windowPolicy,
+diff --git a/src/hydra/camera.h b/src/hydra/camera.h
+index f46fdbd1b..19918ee95 100644
+--- a/src/hydra/camera.h
++++ b/src/hydra/camera.h
+@@ -19,6 +19,10 @@ class HdCyclesCamera final : public PXR_NS::HdCamera {
+   ~HdCyclesCamera() override;
+ 
+   void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam, CCL_NS::Camera *cam) const;
++  void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam,
++                           const PXR_NS::GfMatrix4d &worldToViewMatrix,
++                           const PXR_NS::GfMatrix4d &projectionMatrix,
++                           CCL_NS::Camera *cam) const;
+ 
+   static void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam,
+                                   const PXR_NS::GfCamera &dataUnconformedWindow,
+diff --git a/src/hydra/display_driver.cpp b/src/hydra/display_driver.cpp
+index cca8c8b0e..810520a16 100644
+--- a/src/hydra/display_driver.cpp
++++ b/src/hydra/display_driver.cpp
+@@ -27,12 +27,26 @@ HdCyclesDisplayDriver::HdCyclesDisplayDriver(HdCyclesSession *renderParam, Hgi *
+ 
+ HdCyclesDisplayDriver::~HdCyclesDisplayDriver()
+ {
+-  if (texture_) {
++  graphics_interop_buffer_.clear();
++
++  if (texture_ && _hgi) {
+     _hgi->DestroyTexture(&texture_);
+   }
+ 
+-  if (gl_pbo_id_) {
+-    glDeleteBuffers(1, &gl_pbo_id_);
++  if (gl_context_enable()) {
++    if (gl_upload_sync_) {
++      glDeleteSync((GLsync)gl_upload_sync_);
++      gl_upload_sync_ = nullptr;
++    }
++    if (gl_render_sync_) {
++      glDeleteSync((GLsync)gl_render_sync_);
++      gl_render_sync_ = nullptr;
++    }
++    if (gl_pbo_id_) {
++      glDeleteBuffers(1, &gl_pbo_id_);
++      gl_pbo_id_ = 0;
++    }
++    gl_context_disable();
+   }
+ 
+   gl_context_dispose();
+@@ -44,7 +58,7 @@ void HdCyclesDisplayDriver::gl_context_create()
+   if (!gl_context_) {
+     hdc_ = GetDC(CreateWindowA("STATIC",
+                                "HdCycles",
+-                               WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
++                               WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                0,
+                                0,
+                                64,
+@@ -111,8 +125,19 @@ void HdCyclesDisplayDriver::gl_context_dispose()
+ {
+ #ifdef _WIN32
+   if (gl_context_) {
++    if (wglGetCurrentContext() == gl_context_) {
++      wglMakeCurrent(nullptr, nullptr);
++    }
+     TF_VERIFY(wglDeleteContext((HGLRC)gl_context_));
+-    DestroyWindow(WindowFromDC((HDC)hdc_));
++    gl_context_ = nullptr;
++    if (hdc_) {
++      HWND hwnd = WindowFromDC((HDC)hdc_);
++      ReleaseDC(hwnd, (HDC)hdc_);
++      if (hwnd) {
++        DestroyWindow(hwnd);
++      }
++      hdc_ = nullptr;
++    }
+   }
+ #endif
+ }
+@@ -150,6 +175,9 @@ bool HdCyclesDisplayDriver::update_begin(const Params &params,
+ 
+ void HdCyclesDisplayDriver::update_end()
+ {
++  if (gl_upload_sync_) {
++    glDeleteSync((GLsync)gl_upload_sync_);
++  }
+   gl_upload_sync_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+   glFlush();
+ 
+@@ -158,7 +186,9 @@ void HdCyclesDisplayDriver::update_end()
+ 
+ void HdCyclesDisplayDriver::flush()
+ {
+-  gl_context_enable();
++  if (!gl_context_enable()) {
++    return;
++  }
+ 
+   if (gl_upload_sync_) {
+     glWaitSync((GLsync)gl_upload_sync_, 0, GL_TIMEOUT_IGNORED);
+@@ -230,8 +260,9 @@ void HdCyclesDisplayDriver::zero()
+ 
+ void HdCyclesDisplayDriver::draw(const Params &params)
+ {
++  const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
+   auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(
+-      _renderParam->GetDisplayAovBinding().renderBuffer);
++      _renderParam->GetDisplayAovBindingUnsafe().renderBuffer);
+   if (!renderBuffer ||  // Ensure this render buffer matches the texture dimensions
+       (renderBuffer->GetWidth() != params.size.x || renderBuffer->GetHeight() != params.size.y))
+   {
+@@ -283,6 +314,9 @@ void HdCyclesDisplayDriver::draw(const Params &params)
+   glBindTexture(GL_TEXTURE_2D, 0);
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+ 
++  if (gl_render_sync_) {
++    glDeleteSync((GLsync)gl_render_sync_);
++  }
+   gl_render_sync_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+   glFlush();
+ 
+diff --git a/src/hydra/light.cpp b/src/hydra/light.cpp
+index 90506ddd1..5b90f5403 100644
+--- a/src/hydra/light.cpp
++++ b/src/hydra/light.cpp
+@@ -33,6 +33,17 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+     (visibleInPrimaryRay)
+     (falloff)
++    ((cyclesSkyEnable, "cycles:sky:enable"))
++    ((cyclesSkyType, "cycles:sky:type"))
++    ((cyclesSkySunDisc, "cycles:sky:sun_disc"))
++    ((cyclesSkySunSize, "cycles:sky:sun_size"))
++    ((cyclesSkySunIntensity, "cycles:sky:sun_intensity"))
++    ((cyclesSkySunElevation, "cycles:sky:sun_elevation"))
++    ((cyclesSkySunRotation, "cycles:sky:sun_rotation"))
++    ((cyclesSkyAltitude, "cycles:sky:altitude"))
++    ((cyclesSkyAirDensity, "cycles:sky:air_density"))
++    ((cyclesSkyAerosolDensity, "cycles:sky:aerosol_density"))
++    ((cyclesSkyOzoneDensity, "cycles:sky:ozone_density"))
+ );
+ // clang-format on
+ 
+@@ -632,7 +643,123 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
+       }
+     }
+ 
+-    if (auto ds = HdAssetPathDataSource::Cast(lightContainer->Get(HdLightTokens->textureFile))) {
++    bool usePhysicalSky = false;
++    std::string skyQuery;
++    if (_lightType == HdPrimTypeTokens->domeLight) {
++      usePhysicalSky = GetTypedValue<bool>(lightContainer, _tokens->cyclesSkyEnable, false);
++      if (auto ds = HdAssetPathDataSource::Cast(lightContainer->Get(HdLightTokens->textureFile))) {
++        const std::string assetStr = ds->GetTypedValue(0.0f).GetAssetPath();
++        if (assetStr == "cycles:sky") {
++          usePhysicalSky = true;
++        }
++        else if (assetStr.starts_with("cycles:sky?")) {
++          usePhysicalSky = true;
++          skyQuery = assetStr.substr(strlen("cycles:sky?"));
++        }
++      }
++    }
++
++    if (usePhysicalSky) {
++      /* Parse optional key=value query parameters from texture:file ("cycles:sky?elevation=25&...")
++       * so parameters pass reliably through UsdImagingLightAdapter without custom USD adapters. */
++      std::unordered_map<std::string, std::string> skyParams;
++      size_t pos = 0;
++      while (pos < skyQuery.size()) {
++        size_t amp = skyQuery.find('&', pos);
++        if (amp == std::string::npos) {
++          amp = skyQuery.size();
++        }
++        size_t eq = skyQuery.find('=', pos);
++        if (eq != std::string::npos && eq < amp) {
++          skyParams[skyQuery.substr(pos, eq - pos)] = skyQuery.substr(eq + 1, amp - eq - 1);
++        }
++        pos = amp + 1;
++      }
++
++      auto getSkyFloat = [&](const char *qKey, const TfToken &tok, float defVal) -> float {
++        auto it = skyParams.find(qKey);
++        if (it != skyParams.end()) {
++          try {
++            return std::stof(it->second);
++          }
++          catch (...) {
++          }
++        }
++        return GetTypedValue<float>(lightContainer, tok, defVal);
++      };
++      auto getSkyBool = [&](const char *qKey, const TfToken &tok, bool defVal) -> bool {
++        auto it = skyParams.find(qKey);
++        if (it != skyParams.end()) {
++          return it->second == "1" || it->second == "true" || it->second == "True";
++        }
++        return GetTypedValue<bool>(lightContainer, tok, defVal);
++      };
++      auto getSkyStr = [&](const char *qKey, const TfToken &tok, const char *defVal) -> std::string {
++        auto it = skyParams.find(qKey);
++        if (it != skyParams.end()) {
++          return it->second;
++        }
++        return GetTypedValue<TfToken>(lightContainer, tok, TfToken(defVal)).GetString();
++      };
++
++      /* Extract Y-axis yaw from the DomeLight transform so rotating CyclesPhysicalSky around Y
++       * rotates the sun azimuth while keeping the horizon level AND preserving Cycles'
++       * analytical sun-disc importance sampling (use_sun_guiding = true, eliminating fireflies). */
++      const Transform tfm = _object->get_tfm();
++      const float domeYawRad = atan2f(tfm.x.z, tfm.x.x);
++
++      SkyTextureNode *skyNode = graph->create_node<SkyTextureNode>();
++      /* Map Maya Y-up world rays to Cycles Z-up sky coordinates via tex_mapping.rotation
++       * (do NOT link skyNode->input("Vector"), otherwise Cycles disables analytical sun guiding!).
++       * Note: tex_mapping.type defaults to TEXTURE (inverse transform), so -pi/2 around X
++       * produces compute_transform() = R_x(+pi/2), mapping Maya +Y -> Cycles +Z zenith, and
++       * sky_transform = inverse(compute_transform()) = R_x(-pi/2), mapping Cycles +Z sun -> Maya +Y. */
++      skyNode->tex_mapping.rotation = make_float3(-M_PI_2_F, 0.0f, 0.0f);
++
++      const std::string skyTypeStr = getSkyStr("type", _tokens->cyclesSkyType, "multiple_scattering");
++      if (skyTypeStr == "preetham") {
++        skyNode->set_sky_type(NODE_SKY_PREETHAM);
++      }
++      else if (skyTypeStr == "hosek_wilkie") {
++        skyNode->set_sky_type(NODE_SKY_HOSEK);
++      }
++      else if (skyTypeStr == "single_scattering" || skyTypeStr == "nishita") {
++        skyNode->set_sky_type(NODE_SKY_SINGLE_SCATTERING);
++      }
++      else {
++        skyNode->set_sky_type(NODE_SKY_MULTIPLE_SCATTERING);
++      }
++
++      const float sunElevRad = GfDegreesToRadians(
++          getSkyFloat("elevation", _tokens->cyclesSkySunElevation, 15.0f));
++      const float sunRotRad = GfDegreesToRadians(
++                                  getSkyFloat("rotation", _tokens->cyclesSkySunRotation, 0.0f)) +
++                              domeYawRad;
++      const float sunLon = sunRotRad + M_PI_2_F;
++
++      skyNode->set_sun_disc(getSkyBool("sun_disc", _tokens->cyclesSkySunDisc, true));
++      skyNode->set_sun_size(
++          GfDegreesToRadians(getSkyFloat("sun_size", _tokens->cyclesSkySunSize, 0.545f)));
++      skyNode->set_sun_intensity(
++          getSkyFloat("sun_intensity", _tokens->cyclesSkySunIntensity, 1.0f));
++      skyNode->set_sun_elevation(sunElevRad);
++      skyNode->set_sun_rotation(sunRotRad);
++      skyNode->set_sun_direction(make_float3(
++          cosf(sunElevRad) * cosf(sunLon), cosf(sunElevRad) * sinf(sunLon), sinf(sunElevRad)));
++      skyNode->set_altitude(getSkyFloat("altitude", _tokens->cyclesSkyAltitude, 100.0f));
++      skyNode->set_air_density(getSkyFloat("air", _tokens->cyclesSkyAirDensity, 1.0f));
++      skyNode->set_aerosol_density(getSkyFloat("aerosol", _tokens->cyclesSkyAerosolDensity, 1.0f));
++      skyNode->set_ozone_density(getSkyFloat("ozone", _tokens->cyclesSkyOzoneDensity, 1.0f));
++
++      VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
++      mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
++      mathNode->set_vector2(_light->get_strength());
++      graph->connect(skyNode->output("Color"), mathNode->input("Vector1"));
++      graph->connect(mathNode->output("Vector"), outputNode->input("Color"));
++
++      hasSpatialVarying = true;
++    }
++    else if (auto ds = HdAssetPathDataSource::Cast(lightContainer->Get(HdLightTokens->textureFile))) {
+       const SdfAssetPath assetPath = ds->GetTypedValue(0.0f);
+       std::string filename = assetPath.GetResolvedPath();
+       if (filename.empty()) {
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index ad5dcb8e7..a57bd825e 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -11,7 +11,10 @@
+ #include "scene/shader.h"
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
++#include "util/colorspace.h"
+ 
++#include <pxr/base/gf/vec2f.h>
++#include <pxr/base/gf/vec3f.h>
+ #include <pxr/imaging/hd/material.h>
+ #include <pxr/imaging/hd/materialConnectionSchema.h>
+ #include <pxr/imaging/hd/materialNetworkSchema.h>
+@@ -19,6 +22,13 @@
+ #include <pxr/imaging/hd/materialNodeSchema.h>
+ #include <pxr/imaging/hd/materialSchema.h>
+ #include <pxr/imaging/hd/sceneDelegate.h>
++#include <pxr/usd/ar/resolver.h>
++#include <pxr/usd/sdf/assetPath.h>
++#include <pxr/usd/sdf/layer.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <functional>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -33,15 +43,23 @@ static SdfPath MaterialNodeNameToSdfPath(const TfToken &nodeName)
+   if (s[0] == '/' && SdfPath::IsValidPathString(s)) {
+     return SdfPath(s);
+   }
++  const std::string rooted = "/" + s;
++  if (SdfPath::IsValidPathString(rooted)) {
++    return SdfPath(rooted);
++  }
+   return SdfPath::AbsoluteRootPath().AppendChild(nodeName);
+ }
+ 
+ // clang-format off
+ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
+     (cycles)
++    (mtlx)
+     ((cyclesSurface, "cycles:surface"))
+     ((cyclesDisplacement, "cycles:displacement"))
+     ((cyclesVolume, "cycles:volume"))
++    ((mtlxSurface, "mtlx:surface"))
++    ((mtlxDisplacement, "mtlx:displacement"))
++    ((mtlxVolume, "mtlx:volume"))
+     (UsdPreviewSurface)
+     (UsdUVTexture)
+     (UsdPrimvarReader_float)
+@@ -56,29 +74,77 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
+     (g)
+     (b)
+     (result)
++    (out)
++    (outr)
++    (outg)
++    (outb)
++    (outx)
++    (outy)
++    (outz)
+     (st)
+     (wrapS)
+     (wrapT)
++    (uaddressmode)
++    (vaddressmode)
+     (periodic)
++    (extend)
++    (clip)
++    (mirror)
++    (surfaceshader)
++    (displacementshader)
++    (volumeshader)
++    (bsdf)
++    (in)
++    (index)
++    (uvtiling)
++    (uvoffset)
++    (ior)
++    (extinction)
++    (weight)
++    (reflectivity)
++    (edge_color)
++    (base)
++    (top)
++    (bg)
++    (fg)
++    (mix)
++    (normal)
++    (amount)
++    (pivot)
+ );
+ // clang-format on
+ 
+-/* Simple class to handle remapping of USDPreviewSurface nodes and parameters to Cycles
+- * equivalents. */
++/* Remapping of USDPreviewSurface and MaterialX nodes/parameters to native Cycles SVM nodes. */
+ class UsdToCyclesMapping {
+-  using ParamMap = std::unordered_map<TfToken, ustring, TfToken::HashFunctor>;
+-
+  public:
+-  UsdToCyclesMapping(const char *nodeType, ParamMap paramMap)
+-      : _nodeType(nodeType), _paramMap(std::move(paramMap))
++  using ParamMap = std::unordered_map<TfToken, ustring, TfToken::HashFunctor>;
++  using InitFn = std::function<void(ShaderNode *)>;
++
++  UsdToCyclesMapping(const char *nodeType,
++                     ParamMap paramMap,
++                     const char *defaultOutput = nullptr,
++                     InitFn initFn = nullptr)
++      : _nodeType(nodeType),
++        _paramMap(std::move(paramMap)),
++        _defaultOutput(defaultOutput ? defaultOutput : ""),
++        _initFn(std::move(initFn))
+   {
+   }
+ 
++  virtual ~UsdToCyclesMapping() = default;
++
+   ustring nodeType() const
+   {
+     return _nodeType;
+   }
+ 
++  void initNode(ShaderNode *node) const
++  {
++    if (_initFn && node) {
++      _initFn(node);
++    }
++  }
++
+   bool hasParameterMapping(const TfToken &name) const
+   {
+     return _paramMap.find(name) != _paramMap.end();
+@@ -88,23 +154,36 @@ class UsdToCyclesMapping {
+                                     const ShaderInput *inputConnection,
+                                     VtValue * /*value*/ = nullptr) const
+   {
+-    /* UsdNode.name -> Node.input. These all follow a simple pattern that we can just
+-     * remap based on the name or 'Node.input' type. */
+     if (inputConnection) {
++      if (!_defaultOutput.empty() &&
++          (name == CyclesMaterialTokens->out || name == CyclesMaterialTokens->result ||
++           name.IsEmpty()))
++      {
++        return _defaultOutput;
++      }
++
+       if (name == CyclesMaterialTokens->a) {
+         return "alpha";
+       }
+       if (name == CyclesMaterialTokens->rgb) {
+         return "color";
+       }
+-      /* TODO: Is there a better mapping than 'color'? */
+       if (name == CyclesMaterialTokens->r || name == CyclesMaterialTokens->g ||
+           name == CyclesMaterialTokens->b)
+       {
+         return "color";
+       }
++      if (name == CyclesMaterialTokens->outr || name == CyclesMaterialTokens->outx) {
++        return "x";
++      }
++      if (name == CyclesMaterialTokens->outg || name == CyclesMaterialTokens->outy) {
++        return "y";
++      }
++      if (name == CyclesMaterialTokens->outb || name == CyclesMaterialTokens->outz) {
++        return "z";
++      }
+ 
+-      if (name == CyclesMaterialTokens->result) {
++      if (name == CyclesMaterialTokens->result || name == CyclesMaterialTokens->out) {
+         switch (inputConnection->socket_type.type) {
+           case SocketType::BOOLEAN:
+           case SocketType::FLOAT:
+@@ -121,7 +200,6 @@ class UsdToCyclesMapping {
+       }
+     }
+ 
+-    /* Simple mapping case */
+     const auto it = _paramMap.find(name);
+     return it != _paramMap.end() ? it->second.string() : name.GetString();
+   }
+@@ -129,6 +207,8 @@ class UsdToCyclesMapping {
+  private:
+   const ustring _nodeType;
+   ParamMap _paramMap;
++  std::string _defaultOutput;
++  InitFn _initFn;
+ };
+ 
+ class UsdToCyclesTexture : public UsdToCyclesMapping {
+@@ -140,15 +220,22 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
+                             VtValue *value) const override
+   {
+     if (value) {
+-      /* Remap UsdUVTexture.wrapS and UsdUVTexture.wrapT to cycles_image_texture.extension. */
+-      if (name == CyclesMaterialTokens->wrapS || name == CyclesMaterialTokens->wrapT) {
++      if (name == CyclesMaterialTokens->wrapS || name == CyclesMaterialTokens->wrapT ||
++          name == CyclesMaterialTokens->uaddressmode || name == CyclesMaterialTokens->vaddressmode)
++      {
+         const std::string valueString = VtValue::Cast<std::string>(*value).Get<std::string>();
+-
+-        /* A value of 'repeat' in USD is equivalent to 'periodic' in Cycles. */
+-        if (valueString == "repeat") {
++        if (valueString == "repeat" || valueString == "periodic") {
+           *value = VtValue(CyclesMaterialTokens->periodic);
+         }
+-
++        else if (valueString == "clamp") {
++          *value = VtValue(CyclesMaterialTokens->extend);
++        }
++        else if (valueString == "black" || valueString == "constant") {
++          *value = VtValue(CyclesMaterialTokens->clip);
++        }
++        else if (valueString == "mirror") {
++          *value = VtValue(CyclesMaterialTokens->mirror);
++        }
+         return "extension";
+       }
+     }
+@@ -157,21 +244,468 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
+   }
+ };
+ 
++class MtlxOpenPbrMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection) {
++      if (name == TfToken("specular_weight")) {
++        const float w = VtValue::Cast<float>(*value).GetWithDefault(1.0f);
++        *value = VtValue(w * 0.5f);
++      }
++      else if (name == TfToken("thin_film_thickness")) {
++        const float um = VtValue::Cast<float>(*value).GetWithDefault(0.0f);
++        *value = VtValue(um * 1000.0f);
++      }
++      else if (name == TfToken("geometry_thin_walled")) {
++        const bool tw = VtValue::Cast<bool>(*value).GetWithDefault(false);
++        *value = VtValue(int(tw));
++      }
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxStandardSurfaceMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection) {
++      if (name == TfToken("specular")) {
++        const float w = VtValue::Cast<float>(*value).GetWithDefault(1.0f);
++        *value = VtValue(w * 0.5f);
++      }
++      else if (name == TfToken("opacity")) {
++        if (value->IsHolding<GfVec3f>()) {
++          const GfVec3f c = value->UncheckedGet<GfVec3f>();
++          *value = VtValue((c[0] + c[1] + c[2]) / 3.0f);
++        }
++      }
++      else if (name == TfToken("thin_walled")) {
++        const bool tw = VtValue::Cast<bool>(*value).GetWithDefault(false);
++        *value = VtValue(int(tw));
++      }
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxVec2RoughnessMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection && name == TfToken("roughness")) {
++      if (value->IsHolding<GfVec2f>()) {
++        const GfVec2f r = value->UncheckedGet<GfVec2f>();
++        *value = VtValue((r[0] + r[1]) * 0.5f);
++      }
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxVec2ValueMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection && value->IsHolding<GfVec2f>()) {
++      const GfVec2f v = value->UncheckedGet<GfVec2f>();
++      *value = VtValue(GfVec3f(v[0], v[1], (v[0] + v[1]) * 0.5f));
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxVec2ScalarMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection && value->IsHolding<GfVec2f>()) {
++      const GfVec2f v = value->UncheckedGet<GfVec2f>();
++      *value = VtValue((v[0] + v[1]) * 0.5f);
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxRotate3dMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection && name == TfToken("amount")) {
++      const float deg = VtValue::Cast<float>(*value).GetWithDefault(0.0f);
++      *value = VtValue(GfDegreesToRadians(deg));
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
++class MtlxPlace2dMapping : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (value && !inputConnection) {
++      if (name == TfToken("scale") && value->IsHolding<GfVec2f>()) {
++        const GfVec2f s = value->UncheckedGet<GfVec2f>();
++        *value = VtValue(GfVec3f(s[0], s[1], 1.0f));
++      }
++      else if (name == TfToken("offset") && value->IsHolding<GfVec2f>()) {
++        const GfVec2f o = value->UncheckedGet<GfVec2f>();
++        *value = VtValue(GfVec3f(o[0], o[1], 0.0f));
++      }
++      else if (name == TfToken("rotate")) {
++        const float deg = VtValue::Cast<float>(*value).GetWithDefault(0.0f);
++        *value = VtValue(GfVec3f(0.0f, 0.0f, GfDegreesToRadians(deg)));
++      }
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
+ namespace {
+ 
++static bool IsPassThroughMaterialXNode(const std::string &nodeTypeId)
++{
++  return nodeTypeId == "ND_surfacematerial" || nodeTypeId == "surfacematerial" ||
++         nodeTypeId == "ND_surface" || nodeTypeId == "surface" ||
++         nodeTypeId.starts_with("ND_convert_") || nodeTypeId.starts_with("ND_dot_");
++}
++
++static bool IsScalarMtlxSuffix(const std::string &id)
++{
++  return id.ends_with("_float") || id.ends_with("_integer");
++}
++
++static bool IsDataTextureMtlxId(const std::string &id)
++{
++  return id == "ND_image_float" || id == "ND_image_vector2" || id == "ND_image_vector3" ||
++         id == "ND_image_vector4" || id == "ND_tiledimage_float" ||
++         id == "ND_tiledimage_vector2" || id == "ND_tiledimage_vector3" ||
++         id == "ND_tiledimage_vector4";
++}
++
++/* Discover UDIM tiles on disk for a filename containing "<UDIM>" and populate ImageTextureNode. */
++static void ResolveAndConfigureUdim(ImageTextureNode *imgNode,
++                                    const std::string &rawPath,
++                                    const std::vector<std::string> &searchDirs)
++{
++  const size_t udimPos = rawPath.find("<UDIM>");
++  if (udimPos == std::string::npos) {
++    return;
++  }
++
++  namespace fs = std::filesystem;
++
++  auto tryScanPattern = [&](const fs::path &patternPath) -> bool {
++    const fs::path parentDir = patternPath.parent_path();
++    std::error_code ec;
++    if (parentDir.empty() || !fs::exists(parentDir, ec) || !fs::is_directory(parentDir, ec)) {
++      return false;
++    }
++
++    const std::string fname = patternPath.filename().string();
++    const size_t pos = fname.find("<UDIM>");
++    if (pos == std::string::npos) {
++      return false;
++    }
++    const std::string prefix = fname.substr(0, pos);
++    const std::string suffix = fname.substr(pos + 6);
++
++    std::vector<int> foundTiles;
++    for (const auto &entry : fs::directory_iterator(parentDir, ec)) {
++      if (!entry.is_regular_file(ec)) {
++        continue;
++      }
++      const std::string cand = entry.path().filename().string();
++      if (cand.size() != prefix.size() + 4 + suffix.size()) {
++        continue;
++      }
++      if (!cand.starts_with(prefix) || !cand.ends_with(suffix)) {
++        continue;
++      }
++      const std::string digits = cand.substr(prefix.size(), 4);
++      if (std::all_of(digits.begin(), digits.end(), ::isdigit)) {
++        const int tile = std::stoi(digits);
++        if (tile >= 1001 && tile <= 1999) {
++          foundTiles.push_back(tile);
++        }
++      }
++    }
++
++    if (foundTiles.empty()) {
++      return false;
++    }
++
++    std::sort(foundTiles.begin(), foundTiles.end());
++    array<int> tilesArray;
++    tilesArray.resize(foundTiles.size());
++    for (size_t i = 0; i < foundTiles.size(); ++i) {
++      tilesArray[i] = foundTiles[i];
++    }
++
++    imgNode->set_filename(ustring(patternPath.lexically_normal().string()));
++    imgNode->set_tiles(tilesArray);
++    return true;
++  };
++
++  /* 1. Try rawPath directly (if USD already resolved/anchored it). */
++  if (tryScanPattern(fs::path(rawPath))) {
++    return;
++  }
++
++  /* 2. Try ArResolver with 1001 substituted. */
++  {
++    std::string test1001 = rawPath;
++    test1001.replace(udimPos, 6, "1001");
++    const std::string resolved1001 = ArGetResolver().Resolve(test1001).GetPathString();
++    if (!resolved1001.empty()) {
++      const size_t p1001 = resolved1001.rfind("1001");
++      if (p1001 != std::string::npos) {
++        std::string resolvedPattern = resolved1001;
++        resolvedPattern.replace(p1001, 4, "<UDIM>");
++        if (tryScanPattern(fs::path(resolvedPattern))) {
++          return;
++        }
++      }
++    }
++  }
++
++  /* 3. Try anchoring relative paths against loaded USD/MaterialX layers (e.g. *.mtlx). */
++  const fs::path relPath(rawPath);
++  if (relPath.is_relative()) {
++    std::vector<std::string> candidateDirs = searchDirs;
++    for (const SdfLayerHandle &layer : SdfLayer::GetLoadedLayers()) {
++      if (!layer) {
++        continue;
++      }
++      const std::string &realPath = layer->GetRealPath();
++      if (realPath.empty()) {
++        continue;
++      }
++      const std::string dir = fs::path(realPath).parent_path().string();
++      if (!dir.empty() &&
++          std::find(candidateDirs.begin(), candidateDirs.end(), dir) == candidateDirs.end())
++      {
++        candidateDirs.push_back(dir);
++      }
++    }
++
++    for (const std::string &dir : candidateDirs) {
++      fs::path base(dir);
++      for (int up = 0; up < 4; ++up) {
++        if (tryScanPattern((base / relPath).lexically_normal())) {
++          return;
++        }
++        /* Also try stripping leading "../" components against asset root dirs. */
++        std::string stripped = rawPath;
++        while (stripped.starts_with("../") || stripped.starts_with("..\\")) {
++          stripped = stripped.substr(3);
++          if (tryScanPattern((base / fs::path(stripped)).lexically_normal())) {
++            return;
++          }
++        }
++        if (!base.has_parent_path() || base == base.parent_path()) {
++          break;
++        }
++        base = base.parent_path();
++      }
++    }
++  }
++}
++
+ class UsdToCycles {
+   const UsdToCyclesMapping UsdPreviewSurface = {
+       "principled_bsdf",
+       {
+           {TfToken("diffuseColor"), ustring("base_color")},
+-          {TfToken("emissiveColor"), ustring("emission")},
+-          {TfToken("specularColor"), ustring("specular")},
++          {TfToken("emissiveColor"), ustring("emission_color")},
++          {TfToken("specularColor"), ustring("specular_tint")},
++          {TfToken("clearcoat"), ustring("coat_weight")},
+           {TfToken("clearcoatRoughness"), ustring("coat_roughness")},
+           {TfToken("opacity"), ustring("alpha")},
+-          /* opacityThreshold */
+-          /* occlusion */
+-          /* displacement */
++      },
++      "BSDF"};
++
++  const MtlxOpenPbrMapping MtlxOpenPbrSurface = {
++      "principled_bsdf",
++      {
++          {TfToken("base_color"), ustring("base_color")},
++          {TfToken("base_diffuse_roughness"), ustring("diffuse_roughness")},
++          {TfToken("base_metalness"), ustring("metallic")},
++          {TfToken("specular_weight"), ustring("specular_ior_level")},
++          {TfToken("specular_color"), ustring("specular_tint")},
++          {TfToken("specular_roughness"), ustring("roughness")},
++          {TfToken("specular_ior"), ustring("ior")},
++          {TfToken("specular_roughness_anisotropy"), ustring("anisotropic")},
++          {TfToken("transmission_weight"), ustring("transmission_weight")},
++          {TfToken("transmission_dispersion_scale"), ustring("transmission_dispersion_scale")},
++          {TfToken("transmission_dispersion_abbe_number"),
++           ustring("transmission_dispersion_abbe_number")},
++          {TfToken("subsurface_weight"), ustring("subsurface_weight")},
++          {TfToken("subsurface_radius"), ustring("subsurface_scale")},
++          {TfToken("subsurface_radius_scale"), ustring("subsurface_radius")},
++          {TfToken("subsurface_scatter_anisotropy"), ustring("subsurface_anisotropy")},
++          {TfToken("fuzz_weight"), ustring("sheen_weight")},
++          {TfToken("fuzz_color"), ustring("sheen_tint")},
++          {TfToken("fuzz_roughness"), ustring("sheen_roughness")},
++          {TfToken("coat_weight"), ustring("coat_weight")},
++          {TfToken("coat_color"), ustring("coat_tint")},
++          {TfToken("coat_roughness"), ustring("coat_roughness")},
++          {TfToken("coat_ior"), ustring("coat_ior")},
++          {TfToken("thin_film_thickness"), ustring("thin_film_thickness")},
++          {TfToken("thin_film_ior"), ustring("thin_film_ior")},
++          {TfToken("emission_luminance"), ustring("emission_strength")},
++          {TfToken("emission_color"), ustring("emission_color")},
++          {TfToken("geometry_opacity"), ustring("alpha")},
++          {TfToken("geometry_thin_walled"), ustring("thin_wall")},
++          {TfToken("geometry_normal"), ustring("normal")},
++          {TfToken("geometry_coat_normal"), ustring("coat_normal")},
++          {TfToken("geometry_tangent"), ustring("tangent")},
++      },
++      "BSDF",
++      [](ShaderNode *node) {
++        auto *bsdf = static_cast<PrincipledBsdfNode *>(node);
++        bsdf->set_roughness(0.3f);
++        bsdf->set_coat_ior(1.6f);
++        bsdf->set_coat_roughness(0.0f);
++      }};
++
++  const MtlxStandardSurfaceMapping MtlxStandardSurface = {
++      "principled_bsdf",
++      {
++          {TfToken("base_color"), ustring("base_color")},
++          {TfToken("diffuse_roughness"), ustring("diffuse_roughness")},
++          {TfToken("metalness"), ustring("metallic")},
++          {TfToken("specular"), ustring("specular_ior_level")},
++          {TfToken("specular_color"), ustring("specular_tint")},
++          {TfToken("specular_roughness"), ustring("roughness")},
++          {TfToken("specular_IOR"), ustring("ior")},
++          {TfToken("specular_anisotropy"), ustring("anisotropic")},
++          {TfToken("specular_rotation"), ustring("anisotropic_rotation")},
++          {TfToken("transmission"), ustring("transmission_weight")},
++          {TfToken("subsurface"), ustring("subsurface_weight")},
++          {TfToken("subsurface_radius"), ustring("subsurface_radius")},
++          {TfToken("subsurface_scale"), ustring("subsurface_scale")},
++          {TfToken("subsurface_anisotropy"), ustring("subsurface_anisotropy")},
++          {TfToken("sheen"), ustring("sheen_weight")},
++          {TfToken("sheen_color"), ustring("sheen_tint")},
++          {TfToken("sheen_roughness"), ustring("sheen_roughness")},
++          {TfToken("coat"), ustring("coat_weight")},
++          {TfToken("coat_color"), ustring("coat_tint")},
++          {TfToken("coat_roughness"), ustring("coat_roughness")},
++          {TfToken("coat_IOR"), ustring("coat_ior")},
++          {TfToken("coat_normal"), ustring("coat_normal")},
++          {TfToken("thin_film_thickness"), ustring("thin_film_thickness")},
++          {TfToken("thin_film_IOR"), ustring("thin_film_ior")},
++          {TfToken("emission"), ustring("emission_strength")},
++          {TfToken("emission_color"), ustring("emission_color")},
++          {TfToken("opacity"), ustring("alpha")},
++          {TfToken("thin_walled"), ustring("thin_wall")},
++          {TfToken("normal"), ustring("normal")},
++          {TfToken("tangent"), ustring("tangent")},
++      },
++      "BSDF",
++      [](ShaderNode *node) {
++        auto *bsdf = static_cast<PrincipledBsdfNode *>(node);
++        bsdf->set_roughness(0.2f);
++        bsdf->set_coat_roughness(0.1f);
++      }};
++
++  /* MaterialX elemental BSDF nodes */
++  const UsdToCyclesMapping MtlxDiffuseBsdf = {
++      "diffuse_bsdf",
++      {
++          {TfToken("color"), ustring("color")},
++          {TfToken("roughness"), ustring("roughness")},
++          {TfToken("normal"), ustring("normal")},
++      },
++      "BSDF"};
++
++  const MtlxVec2RoughnessMapping MtlxDielectricBsdf = {
++      "glossy_bsdf",
++      {
++          {TfToken("tint"), ustring("color")},
++          {TfToken("roughness"), ustring("roughness")},
++          {TfToken("normal"), ustring("normal")},
++      },
++      "BSDF",
++      [](ShaderNode *node) {
++        auto *glossy = static_cast<GlossyBsdfNode *>(node);
++        glossy->set_color(one_float3());
++        glossy->set_roughness(0.05f);
++        glossy->set_distribution(CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
++      }};
++
++  const MtlxVec2RoughnessMapping MtlxConductorBsdf = {
++      "metallic_bsdf",
++      {
++          {TfToken("ior"), ustring("ior")},
++          {TfToken("extinction"), ustring("k")},
++          {TfToken("roughness"), ustring("roughness")},
++          {TfToken("normal"), ustring("normal")},
++          {TfToken("tangent"), ustring("tangent")},
++      },
++      "BSDF",
++      [](ShaderNode *node) {
++        auto *metal = static_cast<MetallicBsdfNode *>(node);
++        metal->set_fresnel_type(CLOSURE_BSDF_PHYSICAL_CONDUCTOR);
++        metal->set_distribution(CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
+       }};
++
++  const UsdToCyclesMapping MtlxSheenBsdf = {
++      "sheen_bsdf",
++      {
++          {TfToken("color"), ustring("color")},
++          {TfToken("roughness"), ustring("roughness")},
++          {TfToken("normal"), ustring("normal")},
++      },
++      "BSDF"};
++
++  const UsdToCyclesMapping MtlxMixBsdf = {
++      "mix_closure",
++      {
++          {TfToken("bg"), ustring("closure1")},
++          {TfToken("fg"), ustring("closure2")},
++          {TfToken("mix"), ustring("fac")},
++      },
++      "Closure"};
++
++  const UsdToCyclesMapping MtlxLayerBsdf = {
++      "mix_closure",
++      {
++          {TfToken("base"), ustring("closure1")},
++          {TfToken("top"), ustring("closure2")},
++      },
++      "Closure"};
++
+   const UsdToCyclesTexture UsdUVTexture = {
+       "image_texture",
+       {
+@@ -181,8 +715,263 @@ class UsdToCycles {
+           {TfToken("file"), ustring("filename")},
+           {TfToken("sourceColorSpace"), ustring("colorspace")},
+       }};
+-  const UsdToCyclesMapping UsdPrimvarReader = {"attribute",
+-                                               {{TfToken("varname"), ustring("attribute")}}};
++
++  const UsdToCyclesTexture MtlxImageColor = {
++      "image_texture",
++      {
++          {TfToken("file"), ustring("filename")},
++          {TfToken("texcoord"), ustring("vector")},
++          {CyclesMaterialTokens->uaddressmode, ustring("extension")},
++          {CyclesMaterialTokens->vaddressmode, ustring("extension")},
++      },
++      "color",
++      [](ShaderNode *node) {
++        static_cast<ImageTextureNode *>(node)->set_colorspace(u_colorspace_auto);
++      }};
++
++  const UsdToCyclesTexture MtlxImageData = {
++      "image_texture",
++      {
++          {TfToken("file"), ustring("filename")},
++          {TfToken("texcoord"), ustring("vector")},
++          {CyclesMaterialTokens->uaddressmode, ustring("extension")},
++          {CyclesMaterialTokens->vaddressmode, ustring("extension")},
++      },
++      "color",
++      [](ShaderNode *node) {
++        static_cast<ImageTextureNode *>(node)->set_colorspace(u_colorspace_data);
++      }};
++
++  const UsdToCyclesMapping UsdPrimvarReader = {
++      "attribute", {{TfToken("varname"), ustring("attribute")}}};
++
++  const UsdToCyclesMapping MtlxGeomPropValue = {
++      "attribute", {{TfToken("geomprop"), ustring("attribute")}}, "color"};
++
++  const UsdToCyclesMapping MtlxNormalMap = {
++      "normal_map",
++      {
++          {TfToken("in"), ustring("color")},
++          {TfToken("scale"), ustring("strength")},
++      },
++      "normal"};
++
++  const UsdToCyclesMapping MtlxBump = {
++      "bump",
++      {
++          {TfToken("height"), ustring("height")},
++          {TfToken("scale"), ustring("distance")},
++          {TfToken("normal"), ustring("normal")},
++      },
++      "normal"};
++
++  const UsdToCyclesMapping MtlxDisplacement = {
++      "displacement",
++      {
++          {TfToken("displacement"), ustring("height")},
++          {TfToken("scale"), ustring("scale")},
++      },
++      "displacement",
++      [](ShaderNode *node) { static_cast<DisplacementNode *>(node)->set_midlevel(0.0f); }};
++
++  const UsdToCyclesMapping MtlxTexCoord = {"texture_coordinate", {}, "UV"};
++  const UsdToCyclesMapping MtlxViewDir = {"geometry", {}, "Incoming"};
++  const UsdToCyclesMapping MtlxNormal = {"geometry", {}, "Normal"};
++  const UsdToCyclesMapping MtlxPosition = {"geometry", {}, "Position"};
++  const UsdToCyclesMapping MtlxTangent = {"tangent", {}, "Tangent"};
++
++  const MtlxPlace2dMapping MtlxPlace2d = {
++      "mapping",
++      {
++          {TfToken("texcoord"), ustring("vector")},
++          {TfToken("scale"), ustring("scale")},
++          {TfToken("offset"), ustring("location")},
++          {TfToken("rotate"), ustring("rotation")},
++      },
++      "vector"};
++
++  const UsdToCyclesMapping MtlxConstantFloat = {
++      "value", {{TfToken("value"), ustring("value")}}, "value"};
++
++  const MtlxVec2ScalarMapping MtlxConstantVec2 = {
++      "value", {{TfToken("value"), ustring("value")}}, "value"};
++
++  const UsdToCyclesMapping MtlxConstantColor = {
++      "color", {{TfToken("value"), ustring("value")}}, "color"};
++
++  const UsdToCyclesMapping MtlxMixColor = {
++      "mix_color",
++      {
++          {TfToken("bg"), ustring("a")},
++          {TfToken("fg"), ustring("b")},
++          {TfToken("mix"), ustring("fac")},
++      },
++      "result"};
++
++  const UsdToCyclesMapping MtlxMixFloat = {
++      "mix_float",
++      {
++          {TfToken("bg"), ustring("a")},
++          {TfToken("fg"), ustring("b")},
++          {TfToken("mix"), ustring("fac")},
++      },
++      "result"};
++
++  const MtlxVec2ValueMapping MtlxMixVector = {
++      "mix_vector",
++      {
++          {TfToken("bg"), ustring("a")},
++          {TfToken("fg"), ustring("b")},
++          {TfToken("mix"), ustring("fac")},
++      },
++      "result"};
++
++  const UsdToCyclesMapping MtlxInvert = {
++      "invert", {{TfToken("in"), ustring("color")}}, "color"};
++
++  const UsdToCyclesMapping MtlxRgbToBw = {
++      "rgb_to_bw", {{TfToken("in"), ustring("color")}}, "val"};
++
++  const UsdToCyclesMapping MtlxHsvAdjust = {
++      "hsv", {{TfToken("in"), ustring("color")}}, "color"};
++
++  const UsdToCyclesMapping MtlxMapRange = {
++      "map_range",
++      {
++          {TfToken("in"), ustring("value")},
++          {TfToken("inlow"), ustring("from_min")},
++          {TfToken("inhigh"), ustring("from_max")},
++          {TfToken("outlow"), ustring("to_min")},
++          {TfToken("outhigh"), ustring("to_max")},
++          {TfToken("doclamp"), ustring("clamp")},
++      },
++      "result",
++      [](ShaderNode *node) { static_cast<MapRangeNode *>(node)->set_clamp(false); }};
++
++  const UsdToCyclesMapping MtlxVecMapRange = {
++      "vector_map_range",
++      {
++          {TfToken("in"), ustring("vector")},
++          {TfToken("inlow"), ustring("from_min")},
++          {TfToken("inhigh"), ustring("from_max")},
++          {TfToken("outlow"), ustring("to_min")},
++          {TfToken("outhigh"), ustring("to_max")},
++          {TfToken("doclamp"), ustring("use_clamp")},
++      },
++      "vector",
++      [](ShaderNode *node) { static_cast<VectorMapRangeNode *>(node)->set_use_clamp(false); }};
++
++  const UsdToCyclesMapping MtlxClampFloat = {
++      "clamp",
++      {
++          {TfToken("in"), ustring("value")},
++          {TfToken("low"), ustring("min")},
++          {TfToken("high"), ustring("max")},
++      },
++      "result"};
++
++  const MtlxRotate3dMapping MtlxRotate3d = {
++      "vector_rotate",
++      {
++          {TfToken("in"), ustring("vector")},
++          {TfToken("axis"), ustring("axis")},
++          {TfToken("amount"), ustring("angle")},
++      },
++      "vector",
++      [](ShaderNode *node) {
++        static_cast<VectorRotateNode *>(node)->set_rotate_type(NODE_VECTOR_ROTATE_TYPE_AXIS);
++      }};
++
++  const UsdToCyclesMapping MtlxSeparate = {
++      "separate_xyz", {{TfToken("in"), ustring("vector")}}};
++
++  const UsdToCyclesMapping MtlxCombine = {
++      "combine_xyz",
++      {
++          {TfToken("in1"), ustring("x")},
++          {TfToken("in2"), ustring("y")},
++          {TfToken("in3"), ustring("z")},
++      },
++      "vector"};
++
++  const UsdToCyclesMapping MtlxNoise2d = {
++      "noise_texture",
++      {
++          {TfToken("texcoord"), ustring("vector")},
++          {TfToken("position"), ustring("vector")},
++      },
++      "fac",
++      [](ShaderNode *node) { static_cast<NoiseTextureNode *>(node)->set_dimensions(2); }};
++
++  const UsdToCyclesMapping MtlxNoise3d = {
++      "noise_texture",
++      {
++          {TfToken("position"), ustring("vector")},
++          {TfToken("octaves"), ustring("detail")},
++          {TfToken("lacunarity"), ustring("lacunarity")},
++          {TfToken("diminish"), ustring("roughness")},
++      },
++      "fac",
++      [](ShaderNode *node) { static_cast<NoiseTextureNode *>(node)->set_dimensions(3); }};
++
++  static UsdToCyclesMapping MakeMathMapping(NodeMathType op)
++  {
++    return UsdToCyclesMapping(
++        "math",
++        {
++            {TfToken("in"), ustring("value1")},
++            {TfToken("in1"), ustring("value1")},
++            {TfToken("in2"), ustring("value2")},
++        },
++        "value",
++        [op](ShaderNode *node) { static_cast<MathNode *>(node)->set_math_type(op); });
++  }
++
++  static UsdToCyclesMapping MakeVecMathMapping(NodeVectorMathType op,
++                                               const char *outSock = "vector")
++  {
++    return UsdToCyclesMapping(
++        "vector_math",
++        {
++            {TfToken("in"), ustring("vector1")},
++            {TfToken("in1"), ustring("vector1")},
++            {TfToken("in2"), ustring("vector2")},
++        },
++        outSock,
++        [op](ShaderNode *node) { static_cast<VectorMathNode *>(node)->set_math_type(op); });
++  }
++
++  const UsdToCyclesMapping MtlxMathAdd = MakeMathMapping(NODE_MATH_ADD);
++  const UsdToCyclesMapping MtlxMathSub = MakeMathMapping(NODE_MATH_SUBTRACT);
++  const UsdToCyclesMapping MtlxMathMul = MakeMathMapping(NODE_MATH_MULTIPLY);
++  const UsdToCyclesMapping MtlxMathDiv = MakeMathMapping(NODE_MATH_DIVIDE);
++  const UsdToCyclesMapping MtlxMathPow = MakeMathMapping(NODE_MATH_POWER);
++  const UsdToCyclesMapping MtlxMathMin = MakeMathMapping(NODE_MATH_MINIMUM);
++  const UsdToCyclesMapping MtlxMathMax = MakeMathMapping(NODE_MATH_MAXIMUM);
++  const UsdToCyclesMapping MtlxMathAbs = MakeMathMapping(NODE_MATH_ABSOLUTE);
++  const UsdToCyclesMapping MtlxMathAsin = MakeMathMapping(NODE_MATH_ARCSINE);
++  const UsdToCyclesMapping MtlxMathAcos = MakeMathMapping(NODE_MATH_ARCCOSINE);
++  const UsdToCyclesMapping MtlxMathExp = MakeMathMapping(NODE_MATH_EXPONENT);
++  const UsdToCyclesMapping MtlxMathLn = UsdToCyclesMapping(
++      "math",
++      {{TfToken("in"), ustring("value1")}},
++      "value",
++      [](ShaderNode *node) {
++        auto *m = static_cast<MathNode *>(node);
++        m->set_math_type(NODE_MATH_LOGARITHM);
++        m->set_value2(2.718281828459045f);
++      });
++
++  const UsdToCyclesMapping MtlxVecAdd = MakeVecMathMapping(NODE_VECTOR_MATH_ADD);
++  const UsdToCyclesMapping MtlxVecSub = MakeVecMathMapping(NODE_VECTOR_MATH_SUBTRACT);
++  const UsdToCyclesMapping MtlxVecMul = MakeVecMathMapping(NODE_VECTOR_MATH_MULTIPLY);
++  const UsdToCyclesMapping MtlxVecDiv = MakeVecMathMapping(NODE_VECTOR_MATH_DIVIDE);
++  const UsdToCyclesMapping MtlxVecMin = MakeVecMathMapping(NODE_VECTOR_MATH_MINIMUM);
++  const UsdToCyclesMapping MtlxVecMax = MakeVecMathMapping(NODE_VECTOR_MATH_MAXIMUM);
++  const UsdToCyclesMapping MtlxVecAbs = MakeVecMathMapping(NODE_VECTOR_MATH_ABSOLUTE);
++  const UsdToCyclesMapping MtlxVecNorm = MakeVecMathMapping(NODE_VECTOR_MATH_NORMALIZE);
++  const UsdToCyclesMapping MtlxVecDot = MakeVecMathMapping(NODE_VECTOR_MATH_DOT_PRODUCT, "value");
++  const UsdToCyclesMapping MtlxVecCross = MakeVecMathMapping(NODE_VECTOR_MATH_CROSS_PRODUCT);
+ 
+  public:
+   const UsdToCyclesMapping *findUsd(const TfToken &usdNodeType)
+@@ -202,8 +991,174 @@ class UsdToCycles {
+       return &UsdPrimvarReader;
+     }
+ 
++    const std::string &id = usdNodeType.GetString();
++
++    /* MaterialX monolithic surface shaders */
++    if (id.starts_with("ND_open_pbr_surface") || id == "open_pbr_surface") {
++      return &MtlxOpenPbrSurface;
++    }
++    if (id.starts_with("ND_standard_surface") || id == "standard_surface") {
++      return &MtlxStandardSurface;
++    }
++    if (id.starts_with("ND_UsdPreviewSurface")) {
++      return &UsdPreviewSurface;
++    }
++
++    /* MaterialX elemental BSDF & layering nodes */
++    if (id == "ND_oren_nayar_diffuse_bsdf" || id == "ND_burley_diffuse_bsdf") {
++      return &MtlxDiffuseBsdf;
++    }
++    if (id == "ND_dielectric_bsdf") {
++      return &MtlxDielectricBsdf;
++    }
++    if (id == "ND_conductor_bsdf") {
++      return &MtlxConductorBsdf;
++    }
++    if (id == "ND_sheen_bsdf") {
++      return &MtlxSheenBsdf;
++    }
++    if (id == "ND_mix_bsdf") {
++      return &MtlxMixBsdf;
++    }
++    if (id == "ND_layer_bsdf") {
++      return &MtlxLayerBsdf;
++    }
++
++    /* MaterialX textures, UVs, geometry, normal/bump/displacement */
++    if (id.starts_with("ND_image_") || id.starts_with("ND_tiledimage_")) {
++      return IsDataTextureMtlxId(id) ? &MtlxImageData : &MtlxImageColor;
++    }
++    if (id.starts_with("ND_normalmap")) {
++      return &MtlxNormalMap;
++    }
++    if (id.starts_with("ND_bump")) {
++      return &MtlxBump;
++    }
++    if (id.starts_with("ND_displacement_")) {
++      return &MtlxDisplacement;
++    }
++    if (id.starts_with("ND_texcoord_")) {
++      return &MtlxTexCoord;
++    }
++    if (id.starts_with("ND_viewdirection_")) {
++      return &MtlxViewDir;
++    }
++    if (id.starts_with("ND_normal_")) {
++      return &MtlxNormal;
++    }
++    if (id.starts_with("ND_position_")) {
++      return &MtlxPosition;
++    }
++    if (id.starts_with("ND_tangent_")) {
++      return &MtlxTangent;
++    }
++    if (id.starts_with("ND_place2d_")) {
++      return &MtlxPlace2d;
++    }
++    if (id.starts_with("ND_geompropvalue_")) {
++      return &MtlxGeomPropValue;
++    }
++
++    /* Constants & mixing */
++    if (id == "ND_constant_float" || id == "ND_constant_integer") {
++      return &MtlxConstantFloat;
++    }
++    if (id == "ND_constant_vector2") {
++      return &MtlxConstantVec2;
++    }
++    if (id.starts_with("ND_constant_color") || id.starts_with("ND_constant_vector")) {
++      return &MtlxConstantColor;
++    }
++    if (id.starts_with("ND_mix_color")) {
++      return &MtlxMixColor;
++    }
++    if (id == "ND_mix_float") {
++      return &MtlxMixFloat;
++    }
++    if (id.starts_with("ND_mix_vector")) {
++      return &MtlxMixVector;
++    }
++
++    /* Math & vector ops */
++    if (id.starts_with("ND_add_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathAdd : &MtlxVecAdd;
++    }
++    if (id.starts_with("ND_subtract_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathSub : &MtlxVecSub;
++    }
++    if (id.starts_with("ND_multiply_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathMul : &MtlxVecMul;
++    }
++    if (id.starts_with("ND_divide_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathDiv : &MtlxVecDiv;
++    }
++    if (id.starts_with("ND_power_")) {
++      return &MtlxMathPow;
++    }
++    if (id.starts_with("ND_min_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathMin : &MtlxVecMin;
++    }
++    if (id.starts_with("ND_max_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathMax : &MtlxVecMax;
++    }
++    if (id.starts_with("ND_absval_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMathAbs : &MtlxVecAbs;
++    }
++    if (id.starts_with("ND_asin_")) {
++      return &MtlxMathAsin;
++    }
++    if (id.starts_with("ND_acos_")) {
++      return &MtlxMathAcos;
++    }
++    if (id == "ND_exp_float") {
++      return &MtlxMathExp;
++    }
++    if (id == "ND_ln_float") {
++      return &MtlxMathLn;
++    }
++    if (id.starts_with("ND_normalize_")) {
++      return &MtlxVecNorm;
++    }
++    if (id.starts_with("ND_dotproduct_")) {
++      return &MtlxVecDot;
++    }
++    if (id.starts_with("ND_crossproduct_")) {
++      return &MtlxVecCross;
++    }
++    if (id.starts_with("ND_rotate3d_")) {
++      return &MtlxRotate3d;
++    }
++    if (id.starts_with("ND_clamp_")) {
++      return &MtlxClampFloat;
++    }
++    if (id.starts_with("ND_invert_")) {
++      return &MtlxInvert;
++    }
++    if (id.starts_with("ND_luminance_")) {
++      return &MtlxRgbToBw;
++    }
++    if (id.starts_with("ND_hsvadjust_")) {
++      return &MtlxHsvAdjust;
++    }
++    if (id.starts_with("ND_range_") || id.starts_with("ND_remap_")) {
++      return IsScalarMtlxSuffix(id) ? &MtlxMapRange : &MtlxVecMapRange;
++    }
++    if (id.starts_with("ND_separate") || id.starts_with("ND_extract_")) {
++      return &MtlxSeparate;
++    }
++    if (id.starts_with("ND_combine")) {
++      return &MtlxCombine;
++    }
++    if (id.starts_with("ND_noise2d_")) {
++      return &MtlxNoise2d;
++    }
++    if (id.starts_with("ND_noise3d_") || id.starts_with("ND_fractal3d_")) {
++      return &MtlxNoise3d;
++    }
++
+     return nullptr;
+   }
++
+   const UsdToCyclesMapping *findCycles(const ustring & /*cyclesNodeType*/)
+   {
+     return nullptr;
+@@ -254,8 +1209,11 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+     const HdContainerDataSourceHandle &primDs = prim.dataSource;
+ 
+     HdMaterialSchema matSchema = HdMaterialSchema::GetFromParent(primDs);
+-    /* Prefer cycles network if it exists, otherwise use universal network. */
++    /* Prefer cycles network, then MaterialX ('mtlx'), then universal network. */
+     HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
++    if (!network) {
++      network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->mtlx);
++    }
+     if (!network) {
+       network = matSchema.GetMaterialNetwork();
+     }
+@@ -279,7 +1237,6 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+       }
+ 
+       if (!graph) {
+-        /* Default shader if translation failed, so something is visible. */
+         graph = make_unique<ShaderGraph>();
+         PrincipledBsdfNode *bsdf = graph->create_node<PrincipledBsdfNode>();
+         graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+@@ -303,6 +1260,37 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+                                         HdMaterialNodeParameterContainerSchema params,
+                                         const SdfPath &nodePath)
+ {
++  /* Handle compound ND_contrast_float parameters directly. */
++  if (nodeDesc.contrastSub && nodeDesc.contrastMul && nodeDesc.contrastAdd) {
++    for (const TfToken &paramName : params.GetNames()) {
++      auto valueDs = params.Get(paramName).GetValue();
++      if (!valueDs) {
++        continue;
++      }
++      const float val = VtValue::Cast<float>(valueDs->GetValue(0.0f)).GetWithDefault(0.0f);
++      if (paramName == CyclesMaterialTokens->in) {
++        static_cast<MathNode *>(nodeDesc.contrastSub)->set_value1(val);
++      }
++      else if (paramName == CyclesMaterialTokens->pivot) {
++        static_cast<MathNode *>(nodeDesc.contrastSub)->set_value2(val);
++        static_cast<MathNode *>(nodeDesc.contrastAdd)->set_value2(val);
++      }
++      else if (paramName == CyclesMaterialTokens->amount) {
++        static_cast<MathNode *>(nodeDesc.contrastMul)->set_value2(val);
++      }
++    }
++    return;
++  }
++
++  GfVec2f uvTiling(1.0f, 1.0f);
++  GfVec2f uvOffset(0.0f, 0.0f);
++  bool hasUvTransform = false;
++  bool isUsdPreviewSurface = (nodeDesc.mtlxType == "UsdPreviewSurface" ||
++                              nodeDesc.mtlxType.starts_with("ND_UsdPreviewSurface"));
++  int useSpecularWorkflow = 0;
++  bool hasSpecularColor = false;
++  GfVec3f specularColorVal(0.0f, 0.0f, 0.0f);
++
+   for (const TfToken &paramName : params.GetNames()) {
+     auto valueDs = params.Get(paramName).GetValue();
+     if (!valueDs) {
+@@ -310,13 +1298,60 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+     }
+     VtValue value = valueDs->GetValue(0.0f);
+ 
+-    /* See if the parameter name is in USDPreviewSurface terms, and needs to be converted .*/
++    if (isUsdPreviewSurface) {
++      if (paramName == TfToken("useSpecularWorkflow")) {
++        useSpecularWorkflow = VtValue::Cast<int>(value).GetWithDefault(0);
++        continue;
++      }
++      if (paramName == TfToken("specularColor") && value.IsHolding<GfVec3f>()) {
++        hasSpecularColor = true;
++        specularColorVal = value.UncheckedGet<GfVec3f>();
++        continue;
++      }
++    }
++
++    if (paramName == CyclesMaterialTokens->index &&
++        nodeDesc.node->type->name == "separate_xyz")
++    {
++      nodeDesc.extractIndex = VtValue::Cast<int>(value).GetWithDefault(0);
++      continue;
++    }
++
++    if (paramName == CyclesMaterialTokens->uvtiling && value.IsHolding<GfVec2f>()) {
++      uvTiling = value.UncheckedGet<GfVec2f>();
++      hasUvTransform = true;
++      continue;
++    }
++    if (paramName == CyclesMaterialTokens->uvoffset && value.IsHolding<GfVec2f>()) {
++      uvOffset = value.UncheckedGet<GfVec2f>();
++      hasUvTransform = true;
++      continue;
++    }
++
++    /* Track dielectric / sheen layering metadata. */
++    if (nodeDesc.isDielectric) {
++      if (paramName == CyclesMaterialTokens->ior) {
++        nodeDesc.iorValue = VtValue::Cast<float>(value).GetWithDefault(1.5f);
++        continue;
++      }
++      if (paramName == CyclesMaterialTokens->weight) {
++        nodeDesc.weightValue = VtValue::Cast<float>(value).GetWithDefault(1.0f);
++        if (nodeDesc.weightValue <= 0.0f) {
++          nodeDesc.isZeroWeight = true;
++        }
++        continue;
++      }
++    }
++    if (nodeDesc.isSheen && paramName == CyclesMaterialTokens->weight) {
++      nodeDesc.weightValue = VtValue::Cast<float>(value).GetWithDefault(1.0f);
++      continue;
++    }
++
+     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
+     const std::string inputName = inputMapping ?
+                                       inputMapping->parameterName(paramName, nullptr, &value) :
+                                       paramName.GetString();
+ 
+-    /* Find the input to write the parameter value to. */
+     const SocketType *input = nullptr;
+     for (const SocketType &socket : nodeDesc.node->type->inputs) {
+       if (string_iequals(socket.name.string(), inputName) || socket.ui_name == inputName) {
+@@ -326,31 +1361,83 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+     }
+ 
+     if (!input) {
+-      if (inputMapping) {
+-        if (inputMapping->hasParameterMapping(paramName)) {
+-          TF_WARN("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' on '%s'",
+-                  paramName.GetText(),
+-                  nodePath.GetText(),
+-                  inputName.c_str(),
+-                  nodeDesc.node->name.c_str());
++      continue;
++    }
++
++    SetNodeValue(nodeDesc.node, *input, value);
++
++    /* Configure UDIM tiles and sRGB decoding for color image textures. */
++    if (nodeDesc.node->type->name == "image_texture" && input->name == "filename") {
++      auto *imgNode = static_cast<ImageTextureNode *>(nodeDesc.node);
++      const std::string fname = imgNode->get_filename().string();
++      if (fname.find("<UDIM>") != std::string::npos) {
++        ResolveAndConfigureUdim(imgNode, fname, _resolvedSearchDirs);
++      }
++      if (!IsDataTextureMtlxId(nodeDesc.mtlxType) &&
++          imgNode->get_colorspace() != u_colorspace_data)
++      {
++        std::string ext = std::filesystem::path(fname).extension().string();
++        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
++          return static_cast<char>(std::tolower(c));
++        });
++        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".tga" || ext == ".bmp" ||
++            ext == ".tif" || ext == ".tiff")
++        {
++          imgNode->set_colorspace(u_colorspace_srgb);
+         }
+-        else {
+-          TF_WARN("Unsupported USD input '%s' on node '%s' ('%s'); value ignored",
+-                  paramName.GetText(),
+-                  nodePath.GetText(),
+-                  nodeDesc.node->name.c_str());
++      }
++    }
++
++    if (paramName == TfToken("emissiveColor") &&
++        nodeDesc.node->type->name == "principled_bsdf")
++    {
++      if (value.IsHolding<GfVec3f>()) {
++        const GfVec3f e = value.UncheckedGet<GfVec3f>();
++        if (e[0] > 0.0f || e[1] > 0.0f || e[2] > 0.0f) {
++          static_cast<PrincipledBsdfNode *>(nodeDesc.node)->set_emission_strength(1.0f);
+         }
+       }
++    }
++  }
++
++  /* Handle UsdPreviewSurface specularColor / useSpecularWorkflow on PrincipledBsdfNode.
++   * MayaHydra translates Maya openPBRSurface (specularWeight = 0) and lambert to
++   * UsdPreviewSurface with specularColor = (0, 0, 0). In Cycles Principled BSDF, setting only
++   * specular_tint = (0, 0, 0) still leaves full white grazing Fresnel unless specular_ior_level
++   * is zeroed as well. */
++  if (isUsdPreviewSurface && nodeDesc.node->type->name == "principled_bsdf") {
++    auto *bsdf = static_cast<PrincipledBsdfNode *>(nodeDesc.node);
++    if (hasSpecularColor) {
++      const float maxC = std::max({specularColorVal[0], specularColorVal[1], specularColorVal[2]});
++      if (maxC <= 1e-5f) {
++        bsdf->set_specular_ior_level(0.0f);
++        bsdf->set_specular_tint(one_float3());
++      }
+       else {
+-        TF_WARN("Could not find parameter '%s' on node '%s' ('%s')",
+-                paramName.GetText(),
+-                nodePath.GetText(),
+-                nodeDesc.node->name.c_str());
++        const float iorLevel = (useSpecularWorkflow != 0) ?
++                                   std::clamp(maxC / 0.08f, 0.0f, 1.0f) :
++                                   std::clamp(0.5f * maxC, 0.0f, 1.0f);
++        bsdf->set_specular_ior_level(iorLevel);
++        bsdf->set_specular_tint(make_float3(
++            specularColorVal[0] / maxC, specularColorVal[1] / maxC, specularColorVal[2] / maxC));
+       }
+-      continue;
+     }
++    else if (useSpecularWorkflow != 0) {
++      bsdf->set_specular_ior_level(0.0f);
++    }
++  }
+ 
+-    SetNodeValue(nodeDesc.node, *input, value);
++  /* Apply MaterialX ND_tiledimage uvtiling / uvoffset directly on ImageTextureNode::tex_mapping.
++   * Use TextureMapping::POINT (forward transform: uv * uvtiling + uvoffset) because TEXTURE
++   * inverts scale! */
++  if (hasUvTransform && nodeDesc.node->type->name == "image_texture") {
++    ShaderInput *vecIn = nodeDesc.node->input("Vector");
++    if (vecIn && !vecIn->link) {
++      auto *imgNode = static_cast<ImageTextureNode *>(nodeDesc.node);
++      imgNode->tex_mapping.type = TextureMapping::POINT;
++      imgNode->tex_mapping.scale = make_float3(uvTiling[0], uvTiling[1], 1.0f);
++      imgNode->tex_mapping.translation = make_float3(uvOffset[0], uvOffset[1], 0.0f);
++    }
+   }
+ }
+ 
+@@ -359,24 +1446,451 @@ void HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
+   HdMaterialNodeContainerSchema nodes = network.GetNodes();
+   for (const TfToken &nodeName : nodes.GetNames()) {
+     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+-
+     const auto nodeIt = _nodes.find(nodePath);
+     if (nodeIt == _nodes.end()) {
+-      TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
+       continue;
+     }
+-
+     UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath);
+   }
+ }
+ 
++HdCyclesMaterial::PassThroughLink HdCyclesMaterial::ResolvePassThrough(
++    const SdfPath &nodePath, const TfToken &outputName) const
++{
++  SdfPath currPath = nodePath;
++  TfToken currOut = outputName;
++
++  for (int depth = 0; depth < 16; ++depth) {
++    const auto ptIt = _passThroughs.find(currPath);
++    if (ptIt == _passThroughs.end()) {
++      break;
++    }
++    const auto &map = ptIt->second;
++    auto linkIt = map.find(currOut);
++    if (linkIt == map.end()) {
++      linkIt = map.find(CyclesMaterialTokens->out);
++    }
++    if (linkIt == map.end() && !map.empty()) {
++      linkIt = map.begin();
++    }
++    if (linkIt == map.end()) {
++      break;
++    }
++    currPath = linkIt->second.upstreamNodePath;
++    currOut = linkIt->second.upstreamOutputName;
++  }
++
++  return {currPath, currOut};
++}
++
+ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+                                          HdMaterialNodeSchema nodeSchema,
+                                          const SdfPath &nodePath,
++                                         HdMaterialNetworkSchema network,
+                                          ShaderGraph *shaderGraph)
+ {
++  auto resolveUpstreamOutput = [&](const SdfPath &rawPath,
++                                   const TfToken &rawOut,
++                                   const ShaderInput *dstInput) -> ShaderOutput * {
++    const PassThroughLink resolved = ResolvePassThrough(rawPath, rawOut);
++    const auto srcNodeIt = _nodes.find(resolved.upstreamNodePath);
++    if (srcNodeIt == _nodes.end()) {
++      return nullptr;
++    }
++
++    ShaderNode *srcOutNode = srcNodeIt->second.outputNode ? srcNodeIt->second.outputNode :
++                                                            srcNodeIt->second.node;
++    const UsdToCyclesMapping *outputMapping = srcNodeIt->second.mapping;
++    std::string outputName = outputMapping ?
++                                 outputMapping->parameterName(resolved.upstreamOutputName,
++                                                              dstInput) :
++                                 resolved.upstreamOutputName.GetString();
++
++    if (srcOutNode->type->name == "separate_xyz" &&
++        (resolved.upstreamOutputName == CyclesMaterialTokens->out ||
++         resolved.upstreamOutputName.IsEmpty()))
++    {
++      const int idx = srcNodeIt->second.extractIndex;
++      outputName = (idx == 1) ? "y" : (idx == 2 ? "z" : "x");
++    }
++
++    /* For compound output nodes (combine_xyz / add), just pick their primary output. */
++    if (srcNodeIt->second.outputNode && !srcOutNode->outputs.empty()) {
++      return srcOutNode->outputs[0];
++    }
++
++    for (ShaderOutput *out : srcOutNode->outputs) {
++      if (string_iequals(out->socket_type.name.string(), outputName)) {
++        return out;
++      }
++    }
++
++    if (outputMapping && !srcOutNode->outputs.empty()) {
++      return srcOutNode->outputs[0];
++    }
++    return nullptr;
++  };
++
++  auto getConn = [&](HdMaterialNodeSchema ns,
++                     const TfToken &sock,
++                     SdfPath &outPath,
++                     TfToken &outSock) -> bool {
++    HdMaterialConnectionVectorSchema vec = ns.GetInputConnections().Get(sock);
++    if (!vec || vec.GetNumElements() == 0) {
++      return false;
++    }
++    HdMaterialConnectionSchema c = vec.GetElement(0);
++    outPath = c.GetUpstreamNodePath() ?
++                  MaterialNodeNameToSdfPath(c.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
++                  SdfPath();
++    outSock = c.GetUpstreamNodeOutputName() ?
++                  c.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                  TfToken();
++    return !outPath.IsEmpty();
++  };
++
++  auto findSchemaByPath = [&](const SdfPath &p) -> HdMaterialNodeSchema {
++    HdMaterialNodeContainerSchema allNodes = network.GetNodes();
++    for (const TfToken &nm : allNodes.GetNames()) {
++      if (MaterialNodeNameToSdfPath(nm) == p) {
++        return allNodes.Get(nm);
++      }
++    }
++    return HdMaterialNodeSchema(nullptr);
++  };
++
++  /* Special handling for compound ND_contrast_float connections. */
++  if (nodeDesc.contrastSub && nodeDesc.contrastMul && nodeDesc.contrastAdd) {
++    SdfPath upPath;
++    TfToken upOut;
++    if (getConn(nodeSchema, CyclesMaterialTokens->in, upPath, upOut)) {
++      if (ShaderOutput *out = resolveUpstreamOutput(
++              upPath, upOut, nodeDesc.contrastSub->input("Value1")))
++      {
++        shaderGraph->connect(out, nodeDesc.contrastSub->input("Value1"));
++      }
++    }
++    if (getConn(nodeSchema, CyclesMaterialTokens->pivot, upPath, upOut)) {
++      if (ShaderOutput *out = resolveUpstreamOutput(
++              upPath, upOut, nodeDesc.contrastSub->input("Value2")))
++      {
++        shaderGraph->connect(out, nodeDesc.contrastSub->input("Value2"));
++        shaderGraph->connect(out, nodeDesc.contrastAdd->input("Value2"));
++      }
++    }
++    if (getConn(nodeSchema, CyclesMaterialTokens->amount, upPath, upOut)) {
++      if (ShaderOutput *out = resolveUpstreamOutput(
++              upPath, upOut, nodeDesc.contrastMul->input("Value2")))
++      {
++        shaderGraph->connect(out, nodeDesc.contrastMul->input("Value2"));
++      }
++    }
++    return;
++  }
++
++  /* Special handling for MaterialX ND_layer_bsdf(base, top). */
++  if (nodeDesc.mtlxType == "ND_layer_bsdf") {
++    auto *mixNode = static_cast<MixClosureNode *>(nodeDesc.node);
++    SdfPath basePath, topPath;
++    TfToken baseOut, topOut;
++    if (getConn(nodeSchema, CyclesMaterialTokens->base, basePath, baseOut)) {
++      if (ShaderOutput *out = resolveUpstreamOutput(basePath, baseOut, mixNode->input("Closure1")))
++      {
++        shaderGraph->connect(out, mixNode->input("Closure1"));
++      }
++    }
++    if (getConn(nodeSchema, CyclesMaterialTokens->top, topPath, topOut)) {
++      const PassThroughLink resolvedTop = ResolvePassThrough(topPath, topOut);
++      const auto topIt = _nodes.find(resolvedTop.upstreamNodePath);
++      if (topIt != _nodes.end()) {
++        const NodeDesc &topDesc = topIt->second;
++        HdMaterialNodeSchema topSchema = findSchemaByPath(resolvedTop.upstreamNodePath);
++
++        /* Pattern A: top is ND_mix_bsdf(bg = zero-weight dummy, fg = layer, mix = mask). */
++        bool handled = false;
++        if (topDesc.mtlxType == "ND_mix_bsdf" && topSchema) {
++          SdfPath bgPath, fgPath, mixPath;
++          TfToken bgOut, fgOut, mixOut;
++          if (getConn(topSchema, CyclesMaterialTokens->bg, bgPath, bgOut) &&
++              getConn(topSchema, CyclesMaterialTokens->fg, fgPath, fgOut))
++          {
++            const auto bgIt = _nodes.find(ResolvePassThrough(bgPath, bgOut).upstreamNodePath);
++            if (bgIt != _nodes.end() && bgIt->second.isZeroWeight) {
++              if (ShaderOutput *fgOutput = resolveUpstreamOutput(
++                      fgPath, fgOut, mixNode->input("Closure2")))
++              {
++                shaderGraph->connect(fgOutput, mixNode->input("Closure2"));
++              }
++              if (getConn(topSchema, CyclesMaterialTokens->mix, mixPath, mixOut)) {
++                if (ShaderOutput *mOut = resolveUpstreamOutput(
++                        mixPath, mixOut, mixNode->input("Fac")))
++                {
++                  shaderGraph->connect(mOut, mixNode->input("Fac"));
++                }
++              }
++              else {
++                auto pDs = topSchema.GetParameters().Get(CyclesMaterialTokens->mix).GetValue();
++                if (pDs) {
++                  mixNode->set_fac(
++                      VtValue::Cast<float>(pDs->GetValue(0.0f)).GetWithDefault(0.5f));
++                }
++              }
++              handled = true;
++            }
++          }
++        }
++
++        /* Pattern B: top is ND_dielectric_bsdf or ND_mix_bsdf of dielectrics (clearcoat glaze). */
++        if (!handled) {
++          SdfPath dielectricPath;
++          if (topDesc.isDielectric) {
++            dielectricPath = resolvedTop.upstreamNodePath;
++          }
++          else if (topDesc.mtlxType == "ND_mix_bsdf" && topSchema) {
++            SdfPath bgPath, fgPath;
++            TfToken bgOut, fgOut;
++            if (getConn(topSchema, CyclesMaterialTokens->bg, bgPath, bgOut)) {
++              const SdfPath rBg = ResolvePassThrough(bgPath, bgOut).upstreamNodePath;
++              const auto bgIt = _nodes.find(rBg);
++              if (bgIt != _nodes.end() && bgIt->second.isDielectric && !bgIt->second.isZeroWeight)
++              {
++                dielectricPath = rBg;
++              }
++            }
++          }
++
++          if (!dielectricPath.IsEmpty()) {
++            const NodeDesc &dDesc = _nodes[dielectricPath];
++            HdMaterialNodeSchema dSchema = findSchemaByPath(dielectricPath);
++            FresnelNode *fresnel = shaderGraph->create_node<FresnelNode>();
++            fresnel->set_IOR(dDesc.iorValue);
++            if (dSchema) {
++              SdfPath iorPath, nrmPath;
++              TfToken iorOut, nrmOut;
++              if (getConn(dSchema, CyclesMaterialTokens->ior, iorPath, iorOut)) {
++                if (ShaderOutput *io = resolveUpstreamOutput(
++                        iorPath, iorOut, fresnel->input("IOR")))
++                {
++                  shaderGraph->connect(io, fresnel->input("IOR"));
++                }
++              }
++              if (getConn(dSchema, CyclesMaterialTokens->normal, nrmPath, nrmOut)) {
++                if (ShaderOutput *no = resolveUpstreamOutput(
++                        nrmPath, nrmOut, fresnel->input("Normal")))
++                {
++                  shaderGraph->connect(no, fresnel->input("Normal"));
++                }
++              }
++            }
++            if (ShaderOutput *tOut = resolveUpstreamOutput(
++                    topPath, topOut, mixNode->input("Closure2")))
++            {
++              shaderGraph->connect(tOut, mixNode->input("Closure2"));
++            }
++            shaderGraph->connect(fresnel->output("Fac"), mixNode->input("Fac"));
++            handled = true;
++          }
++        }
++
++        /* Helper: energy-conserving layering of MaterialX ND_sheen_bsdf on top of baseClosure:
++         * (1 - weight * E_sheen) * baseClosure + weight * sheenClosure, matching Cycles
++         * Principled BSDF and MaterialX layer(sheen_bsdf, base). */
++        auto applySheenLayer = [&](ShaderOutput *baseOutLink,
++                                   const SdfPath &sheenRawPath,
++                                   const TfToken &sheenRawOut,
++                                   const NodeDesc &sheenDesc,
++                                   HdMaterialNodeSchema sheenSchema) {
++          /* Approximate microfiber sheen directional albedo E_sheen(cosNI) in [0.15, 0.65]. */
++          auto *lw = shaderGraph->create_node<LayerWeightNode>();
++          lw->set_blend(0.5f);
++          auto *eRange = shaderGraph->create_node<MapRangeNode>();
++          eRange->set_from_min(0.0f);
++          eRange->set_from_max(1.0f);
++          eRange->set_to_min(0.15f);
++          eRange->set_to_max(0.65f);
++          eRange->set_clamp(true);
++          shaderGraph->connect(lw->output("Facing"), eRange->input("Value"));
++
++          auto *attenMul = shaderGraph->create_node<MathNode>();
++          attenMul->set_math_type(NODE_MATH_MULTIPLY);
++          attenMul->set_value2(sheenDesc.weightValue);
++          shaderGraph->connect(eRange->output("Result"), attenMul->input("Value1"));
++
++          auto *weightMix = shaderGraph->create_node<MixClosureNode>();
++          weightMix->set_fac(sheenDesc.weightValue);
++          if (ShaderOutput *sOut = resolveUpstreamOutput(
++                  sheenRawPath, sheenRawOut, weightMix->input("Closure2")))
++          {
++            shaderGraph->connect(sOut, weightMix->input("Closure2"));
++          }
++          SdfPath wPath;
++          TfToken wOut;
++          if (sheenSchema && getConn(sheenSchema, CyclesMaterialTokens->weight, wPath, wOut)) {
++            if (ShaderOutput *wo = resolveUpstreamOutput(wPath, wOut, weightMix->input("Fac"))) {
++              shaderGraph->connect(wo, weightMix->input("Fac"));
++              shaderGraph->connect(wo, attenMul->input("Value2"));
++            }
++          }
++
++          /* Attenuate base by (1 - weight * E_sheen). */
++          auto *baseAtten = shaderGraph->create_node<MixClosureNode>();
++          if (baseOutLink) {
++            shaderGraph->connect(baseOutLink, baseAtten->input("Closure1"));
++          }
++          shaderGraph->connect(attenMul->output("Value"), baseAtten->input("Fac"));
++
++          auto *addNode = shaderGraph->create_node<AddClosureNode>();
++          shaderGraph->connect(baseAtten->output("Closure"), addNode->input("Closure1"));
++          shaderGraph->connect(weightMix->output("Closure"), addNode->input("Closure2"));
++          if (mixNode->input("Closure1")->link) {
++            shaderGraph->disconnect(mixNode->input("Closure1"));
++          }
++          shaderGraph->connect(addNode->output("Closure"), mixNode->input("Closure1"));
++          mixNode->set_fac(0.0f);
++        };
++
++        /* Pattern C: top is ND_sheen_bsdf. */
++        if (!handled && topDesc.isSheen) {
++          ShaderOutput *baseOutLink = mixNode->input("Closure1")->link;
++          applySheenLayer(baseOutLink, topPath, topOut, topDesc, topSchema);
++          handled = true;
++        }
++
++        /* Pattern D: top is a nested ND_layer_bsdf(base = ND_mix_bsdf(bg = zero-weight dummy,
++         * fg = layerBsdf, mix = mask), top = sheen/dielectric) — e.g. dust + sheen over glaze. */
++        if (!handled && topDesc.mtlxType == "ND_layer_bsdf" && topSchema) {
++          SdfPath innerBasePath, innerTopPath;
++          TfToken innerBaseOut, innerTopOut;
++          if (getConn(topSchema, CyclesMaterialTokens->base, innerBasePath, innerBaseOut) &&
++              getConn(topSchema, CyclesMaterialTokens->top, innerTopPath, innerTopOut))
++          {
++            const SdfPath rInnerBase = ResolvePassThrough(innerBasePath, innerBaseOut)
++                                           .upstreamNodePath;
++            const auto ibIt = _nodes.find(rInnerBase);
++            HdMaterialNodeSchema ibSchema = findSchemaByPath(rInnerBase);
++            if (ibIt != _nodes.end() && ibIt->second.mtlxType == "ND_mix_bsdf" && ibSchema) {
++              SdfPath bgPath, fgPath, mixPath;
++              TfToken bgOut, fgOut, mixOut;
++              if (getConn(ibSchema, CyclesMaterialTokens->bg, bgPath, bgOut) &&
++                  getConn(ibSchema, CyclesMaterialTokens->fg, fgPath, fgOut))
++              {
++                const auto bgIt = _nodes.find(ResolvePassThrough(bgPath, bgOut).upstreamNodePath);
++                if (bgIt != _nodes.end() && bgIt->second.isZeroWeight) {
++                  /* First blend inner fg over outer base using inner mix mask. */
++                  auto *underMix = shaderGraph->create_node<MixClosureNode>();
++                  if (ShaderOutput *outerBaseOut = mixNode->input("Closure1")->link) {
++                    shaderGraph->disconnect(mixNode->input("Closure1"));
++                    shaderGraph->connect(outerBaseOut, underMix->input("Closure1"));
++                  }
++                  if (ShaderOutput *fgOutput = resolveUpstreamOutput(
++                          fgPath, fgOut, underMix->input("Closure2")))
++                  {
++                    shaderGraph->connect(fgOutput, underMix->input("Closure2"));
++                  }
++                  if (getConn(ibSchema, CyclesMaterialTokens->mix, mixPath, mixOut)) {
++                    if (ShaderOutput *mOut = resolveUpstreamOutput(
++                            mixPath, mixOut, underMix->input("Fac")))
++                    {
++                      shaderGraph->connect(mOut, underMix->input("Fac"));
++                    }
++                  }
++                  else if (auto pDs =
++                               ibSchema.GetParameters().Get(CyclesMaterialTokens->mix).GetValue())
++                  {
++                    underMix->set_fac(
++                        VtValue::Cast<float>(pDs->GetValue(0.0f)).GetWithDefault(0.5f));
++                  }
++
++                  /* Then layer innerTop (sheen or dielectric) over underMix. */
++                  const SdfPath rInnerTop = ResolvePassThrough(innerTopPath, innerTopOut)
++                                                .upstreamNodePath;
++                  const auto itIt = _nodes.find(rInnerTop);
++                  HdMaterialNodeSchema itSchema = findSchemaByPath(rInnerTop);
++                  if (itIt != _nodes.end() && itIt->second.isSheen) {
++                    applySheenLayer(underMix->output("Closure"),
++                                    innerTopPath,
++                                    innerTopOut,
++                                    itIt->second,
++                                    itSchema);
++                  }
++                  else {
++                    shaderGraph->connect(underMix->output("Closure"), mixNode->input("Closure1"));
++                    if (ShaderOutput *itOut = resolveUpstreamOutput(
++                            innerTopPath, innerTopOut, mixNode->input("Closure2")))
++                    {
++                      shaderGraph->connect(itOut, mixNode->input("Closure2"));
++                    }
++                    mixNode->set_fac(0.25f);
++                  }
++                  handled = true;
++                }
++              }
++            }
++          }
++        }
++
++        /* Fallback: blend top over base. */
++        if (!handled) {
++          if (ShaderOutput *tOut = resolveUpstreamOutput(
++                  topPath, topOut, mixNode->input("Closure2")))
++          {
++            shaderGraph->connect(tOut, mixNode->input("Closure2"));
++          }
++          mixNode->set_fac(0.5f);
++        }
++      }
++    }
++    return;
++  }
++
++  /* Special handling for ND_conductor_bsdf wired from ND_artistic_ior -> MetallicBsdf F82! */
++  if (nodeDesc.mtlxType == "ND_conductor_bsdf") {
++    SdfPath iorPath;
++    TfToken iorOut;
++    if (getConn(nodeSchema, CyclesMaterialTokens->ior, iorPath, iorOut)) {
++      const auto artIt = _artisticIors.find(iorPath);
++      if (artIt != _artisticIors.end()) {
++        auto *metal = static_cast<MetallicBsdfNode *>(nodeDesc.node);
++        metal->set_fresnel_type(CLOSURE_BSDF_F82_CONDUCTOR);
++        const ArtisticIorInfo &info = artIt->second;
++        metal->set_color(
++            make_float3(info.reflectivity[0], info.reflectivity[1], info.reflectivity[2]));
++        metal->set_edge_tint(
++            make_float3(info.edgeColor[0], info.edgeColor[1], info.edgeColor[2]));
++        if (info.hasReflectivityConn) {
++          if (ShaderOutput *ro = resolveUpstreamOutput(
++                  info.reflectivityNode, info.reflectivityOut, metal->input("Base Color")))
++          {
++            shaderGraph->connect(ro, metal->input("Base Color"));
++          }
++        }
++        if (info.hasEdgeColorConn) {
++          if (ShaderOutput *eo = resolveUpstreamOutput(
++                  info.edgeColorNode, info.edgeColorOut, metal->input("Edge Tint")))
++          {
++            shaderGraph->connect(eo, metal->input("Edge Tint"));
++          }
++        }
++      }
++    }
++  }
++
+   HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections();
+   for (const TfToken &dstSocketName : conns.GetNames()) {
++    /* Skip artistic_ior ior/extinction sockets already wired into MetallicBsdf F82. */
++    if (nodeDesc.mtlxType == "ND_conductor_bsdf" &&
++        (dstSocketName == CyclesMaterialTokens->ior ||
++         dstSocketName == CyclesMaterialTokens->extinction))
++    {
++      SdfPath upP;
++      TfToken upO;
++      if (getConn(nodeSchema, dstSocketName, upP, upO) &&
++          _artisticIors.find(upP) != _artisticIors.end())
++      {
++        continue;
++      }
++    }
++
+     HdMaterialConnectionVectorSchema connVec = conns.Get(dstSocketName);
+     const size_t count = connVec.GetNumElements();
+     if (count == 0) {
+@@ -388,7 +1902,6 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+                                       inputMapping->parameterName(dstSocketName, nullptr) :
+                                       dstSocketName.GetString();
+ 
+-    /* Find the input to connect to on the passed in node. */
+     ShaderInput *input = nullptr;
+     for (ShaderInput *in : nodeDesc.node->inputs) {
+       if (string_iequals(in->socket_type.name.string(), inputName)) {
+@@ -398,79 +1911,20 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+     }
+ 
+     if (!input) {
+-      if (inputMapping) {
+-        if (inputMapping->hasParameterMapping(dstSocketName)) {
+-          TF_WARN("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' on '%s'",
+-                  dstSocketName.GetText(),
+-                  nodePath.GetText(),
+-                  inputName.c_str(),
+-                  nodeDesc.node->name.c_str());
+-        }
+-        else {
+-          TF_WARN("Unsupported USD input '%s' on node '%s' ('%s'); connection ignored",
+-                  dstSocketName.GetText(),
+-                  nodePath.GetText(),
+-                  nodeDesc.node->name.c_str());
+-        }
+-      }
+-      else {
+-        TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
+-                nodePath.GetText(),
+-                dstSocketName.GetText(),
+-                inputName.c_str());
+-      }
+       continue;
+     }
+ 
+-    /* USD allows N connections per input (MaterialX <switch>, <combine>, struct
+-     * inputs etc). Cycles inputs are single-connection, and the right lowering
+-     * depends on the node type, so just take the first and warn. */
+-    if (count > 1) {
+-      TF_WARN(
+-          "Ignoring multiple connections to '%s.%s'", nodePath.GetText(), dstSocketName.GetText());
+-    }
+-
+     HdMaterialConnectionSchema connSchema = connVec.GetElement(0);
+-    const SdfPath upstreamNodePath =
++    const SdfPath rawUpstreamPath =
+         connSchema.GetUpstreamNodePath() ?
+             MaterialNodeNameToSdfPath(connSchema.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
+             SdfPath();
+-    const TfToken upstreamOutputName = connSchema.GetUpstreamNodeOutputName() ?
+-                                           connSchema.GetUpstreamNodeOutputName()->GetTypedValue(
+-                                               0.0f) :
+-                                           TfToken();
+-
+-    const auto srcNodeIt = _nodes.find(upstreamNodePath);
+-    if (srcNodeIt == _nodes.end()) {
+-      TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', node '%s' was not found",
+-              upstreamNodePath.GetText(),
+-              upstreamOutputName.GetText(),
+-              nodePath.GetText(),
+-              dstSocketName.GetText(),
+-              upstreamNodePath.GetText());
+-      continue;
+-    }
+-
+-    const UsdToCyclesMapping *outputMapping = srcNodeIt->second.mapping;
+-    const std::string outputName = outputMapping ?
+-                                       outputMapping->parameterName(upstreamOutputName, input) :
+-                                       upstreamOutputName.GetString();
+-
+-    ShaderOutput *output = nullptr;
+-    for (ShaderOutput *out : srcNodeIt->second.node->outputs) {
+-      if (string_iequals(out->socket_type.name.string(), outputName)) {
+-        output = out;
+-        break;
+-      }
+-    }
++    const TfToken rawUpstreamOut = connSchema.GetUpstreamNodeOutputName() ?
++                                       connSchema.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                                       TfToken();
+ 
++    ShaderOutput *output = resolveUpstreamOutput(rawUpstreamPath, rawUpstreamOut, input);
+     if (!output) {
+-      TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not found",
+-              upstreamNodePath.GetText(),
+-              upstreamOutputName.GetText(),
+-              nodePath.GetText(),
+-              dstSocketName.GetText(),
+-              outputName.c_str());
+       continue;
+     }
+ 
+@@ -481,100 +1935,284 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSchema network)
+ {
+   _nodes.clear();
++  _artisticIors.clear();
++  _passThroughs.clear();
++  _resolvedSearchDirs.clear();
+ 
+   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+ 
+   HdMaterialNodeContainerSchema nodes = network.GetNodes();
+ 
+-  /* Iterate all the nodes first and build a complete but unconnected graph with parameters set. */
++  /* Pass 0: collect resolved asset directories from non-UDIM textures to help anchor UDIMs. */
++  for (const TfToken &nodeName : nodes.GetNames()) {
++    HdMaterialNodeParameterContainerSchema params = nodes.Get(nodeName).GetParameters();
++    auto fileDs = params.Get(TfToken("file")).GetValue();
++    if (!fileDs) {
++      continue;
++    }
++    const VtValue val = fileDs->GetValue(0.0f);
++    if (val.IsHolding<SdfAssetPath>()) {
++      const std::string &res = val.UncheckedGet<SdfAssetPath>().GetResolvedPath();
++      if (!res.empty()) {
++        const std::string dir = std::filesystem::path(res).parent_path().string();
++        if (!dir.empty() &&
++            std::find(_resolvedSearchDirs.begin(), _resolvedSearchDirs.end(), dir) ==
++                _resolvedSearchDirs.end())
++        {
++          _resolvedSearchDirs.push_back(dir);
++        }
++      }
++    }
++  }
++
++  /* Pass 1: create Cycles nodes, compound expansions, artistic_ior records, and pass-throughs. */
+   for (const TfToken &nodeName : nodes.GetNames()) {
+     HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
+     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+ 
++    const TfToken nodeTypeIdToken = nodeSchema.GetNodeIdentifier() ?
++                                        nodeSchema.GetNodeIdentifier()->GetTypedValue(0.0f) :
++                                        TfToken();
++    const std::string &nodeTypeId = nodeTypeIdToken.GetString();
++
++    if (IsPassThroughMaterialXNode(nodeTypeId)) {
++      HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections();
++      auto &ptMap = _passThroughs[nodePath];
++      for (const TfToken &inName : conns.GetNames()) {
++        HdMaterialConnectionVectorSchema vec = conns.Get(inName);
++        if (vec.GetNumElements() == 0) {
++          continue;
++        }
++        HdMaterialConnectionSchema c = vec.GetElement(0);
++        const SdfPath upPath =
++            c.GetUpstreamNodePath() ?
++                MaterialNodeNameToSdfPath(c.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
++                SdfPath();
++        const TfToken upOut = c.GetUpstreamNodeOutputName() ?
++                                  c.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                                  TfToken();
++        if (inName == CyclesMaterialTokens->surfaceshader || inName == CyclesMaterialTokens->bsdf)
++        {
++          ptMap[HdMaterialTerminalTokens->surface] = {upPath, upOut};
++          ptMap[CyclesMaterialTokens->out] = {upPath, upOut};
++        }
++        else if (inName == CyclesMaterialTokens->displacementshader) {
++          ptMap[HdMaterialTerminalTokens->displacement] = {upPath, upOut};
++        }
++        else if (inName == CyclesMaterialTokens->volumeshader) {
++          ptMap[HdMaterialTerminalTokens->volume] = {upPath, upOut};
++        }
++        else if (nodeTypeId != "ND_surface" && nodeTypeId != "surface" &&
++                 nodeTypeId != "ND_surfacematerial" && nodeTypeId != "surfacematerial")
++        {
++          ptMap[CyclesMaterialTokens->out] = {upPath, upOut};
++        }
++      }
++      continue;
++    }
++
++    /* Record MaterialX ND_artistic_ior for MetallicBsdf F82 wiring. */
++    if (nodeTypeId == "ND_artistic_ior") {
++      ArtisticIorInfo info;
++      HdMaterialNodeParameterContainerSchema params = nodeSchema.GetParameters();
++      if (auto ds = params.Get(CyclesMaterialTokens->reflectivity).GetValue()) {
++        const VtValue v = ds->GetValue(0.0f);
++        if (v.IsHolding<GfVec3f>()) {
++          info.reflectivity = v.UncheckedGet<GfVec3f>();
++        }
++      }
++      if (auto ds = params.Get(CyclesMaterialTokens->edge_color).GetValue()) {
++        const VtValue v = ds->GetValue(0.0f);
++        if (v.IsHolding<GfVec3f>()) {
++          info.edgeColor = v.UncheckedGet<GfVec3f>();
++        }
++      }
++      HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections();
++      if (auto vec = conns.Get(CyclesMaterialTokens->reflectivity); vec && vec.GetNumElements() > 0)
++      {
++        HdMaterialConnectionSchema c = vec.GetElement(0);
++        info.hasReflectivityConn = true;
++        info.reflectivityNode = MaterialNodeNameToSdfPath(
++            c.GetUpstreamNodePath()->GetTypedValue(0.0f));
++        info.reflectivityOut = c.GetUpstreamNodeOutputName() ?
++                                   c.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                                   TfToken();
++      }
++      if (auto vec = conns.Get(CyclesMaterialTokens->edge_color); vec && vec.GetNumElements() > 0)
++      {
++        HdMaterialConnectionSchema c = vec.GetElement(0);
++        info.hasEdgeColorConn = true;
++        info.edgeColorNode = MaterialNodeNameToSdfPath(
++            c.GetUpstreamNodePath()->GetTypedValue(0.0f));
++        info.edgeColorOut = c.GetUpstreamNodeOutputName() ?
++                                c.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                                TfToken();
++      }
++      _artisticIors[nodePath] = info;
++      continue;
++    }
++
++    /* Compound expansion: ND_exp_vector3 / ND_exp_color3 and ND_ln_vector3 / ND_ln_color3. */
++    if (nodeTypeId == "ND_exp_vector3" || nodeTypeId == "ND_exp_color3" ||
++        nodeTypeId == "ND_ln_vector3" || nodeTypeId == "ND_ln_color3")
++    {
++      const bool isExp = nodeTypeId.starts_with("ND_exp_");
++      auto *sep = graph->create_node<SeparateXYZNode>();
++      auto *comb = graph->create_node<CombineXYZNode>();
++      const char *comps[3] = {"X", "Y", "Z"};
++      for (int i = 0; i < 3; ++i) {
++        auto *m = graph->create_node<MathNode>();
++        if (isExp) {
++          m->set_math_type(NODE_MATH_EXPONENT);
++        }
++        else {
++          m->set_math_type(NODE_MATH_LOGARITHM);
++          m->set_value2(2.718281828459045f);
++        }
++        graph->connect(sep->output(comps[i]), m->input("Value1"));
++        graph->connect(m->output("Value"), comb->input(comps[i]));
++      }
++      NodeDesc nd;
++      nd.node = sep;
++      nd.outputNode = comb;
++      nd.mapping = sUsdToCyles->findUsd(TfToken("ND_separate3_vector3"));
++      nd.mtlxType = nodeTypeId;
++      _nodes.emplace(nodePath, nd);
++      continue;
++    }
++
++    /* Compound expansion: ND_contrast_float => (in - pivot) * amount + pivot. */
++    if (nodeTypeId == "ND_contrast_float") {
++      auto *sub = graph->create_node<MathNode>();
++      sub->set_math_type(NODE_MATH_SUBTRACT);
++      sub->set_value2(0.5f);
++      auto *mul = graph->create_node<MathNode>();
++      mul->set_math_type(NODE_MATH_MULTIPLY);
++      mul->set_value2(1.0f);
++      auto *add = graph->create_node<MathNode>();
++      add->set_math_type(NODE_MATH_ADD);
++      add->set_value2(0.5f);
++      graph->connect(sub->output("Value"), mul->input("Value1"));
++      graph->connect(mul->output("Value"), add->input("Value1"));
++
++      NodeDesc nd;
++      nd.node = sub;
++      nd.outputNode = add;
++      nd.contrastSub = sub;
++      nd.contrastMul = mul;
++      nd.contrastAdd = add;
++      nd.mtlxType = nodeTypeId;
++      _nodes.emplace(nodePath, nd);
++      UpdateParameters(_nodes[nodePath], nodeSchema.GetParameters(), nodePath);
++      continue;
++    }
++
+     NodeDesc nodeDesc = {};
++    nodeDesc.mtlxType = nodeTypeId;
+ 
+     const auto nodeIt = _nodes.find(nodePath);
+-    /* Create new node only if it does not exist yet. */
+     if (nodeIt != _nodes.end()) {
+       nodeDesc = nodeIt->second;
+     }
+     else {
+-      /* E.g. cycles_principled_bsdf or UsdPreviewSurface. */
+-      const TfToken nodeTypeIdToken = nodeSchema.GetNodeIdentifier() ?
+-                                          nodeSchema.GetNodeIdentifier()->GetTypedValue(0.0f) :
+-                                          TfToken();
+-      const std::string &nodeTypeId = nodeTypeIdToken.GetString();
+-
+       ustring cyclesType(nodeTypeId);
+       if (nodeTypeId.starts_with("cycles_") || nodeTypeId.starts_with("cycles:")) {
+-        /* Native Cycles note embedded in USDShade. */
+         cyclesType = nodeTypeId.substr(strlen("cycles_"));
+         nodeDesc.mapping = sUsdToCyles->findCycles(cyclesType);
+       }
+       else {
+-        /* Check if any remapping is needed (e.g. for USDPreviewSurface to Cycles nodes). */
+         nodeDesc.mapping = sUsdToCyles->findUsd(nodeTypeIdToken);
+         if (nodeDesc.mapping) {
+           cyclesType = nodeDesc.mapping->nodeType();
+         }
+       }
+ 
+-      /* If it's a native Cycles' node-type, just do the lookup now. */
+       if (const NodeType *nodeType = NodeType::find(cyclesType)) {
+         nodeDesc.node = graph->create_node(nodeType);
++        if (nodeDesc.mapping) {
++          nodeDesc.mapping->initNode(nodeDesc.node);
++        }
++        if (nodeTypeId == "ND_dielectric_bsdf") {
++          nodeDesc.isDielectric = true;
++        }
++        else if (nodeTypeId == "ND_sheen_bsdf") {
++          nodeDesc.isSheen = true;
++        }
+         _nodes.emplace(nodePath, nodeDesc);
+       }
+       else {
+-        TF_RUNTIME_ERROR("Could not create node '%s'", nodePath.GetText());
++        TF_WARN("Unsupported shader node '%s' (type '%s')",
++                nodePath.GetText(),
++                nodeTypeId.c_str());
+         continue;
+       }
+     }
+ 
+-    UpdateParameters(nodeDesc, nodeSchema.GetParameters(), nodePath);
++    UpdateParameters(_nodes[nodePath], nodeSchema.GetParameters(), nodePath);
+   }
+ 
+-  /* Now that all nodes have been constructed, iterate the network again and build up any
+-   * connections between nodes. */
++  /* Pass 2: connect nodes. */
+   for (const TfToken &nodeName : nodes.GetNames()) {
+     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+-
+     const auto nodeIt = _nodes.find(nodePath);
+     if (nodeIt == _nodes.end()) {
+-      TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
+       continue;
+     }
+-
+-    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, graph.get());
++    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, network, graph.get());
+   }
+ 
+-  /* Finally connect the terminals to the graph output (Surface, Volume, Displacement). */
++  /* Pass 3: connect terminals (unwrapping ND_surfacematerial / ND_surface if present). */
+   HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
+   for (const TfToken &terminalName : terminals.GetNames()) {
+     HdMaterialConnectionSchema termSchema = terminals.Get(terminalName);
+-    const SdfPath upstreamNodePath =
++    const SdfPath rawUpstreamPath =
+         termSchema.GetUpstreamNodePath() ?
+             MaterialNodeNameToSdfPath(termSchema.GetUpstreamNodePath()->GetTypedValue(0.0f)) :
+             SdfPath();
+-    const TfToken upstreamOutputName = termSchema.GetUpstreamNodeOutputName() ?
+-                                           termSchema.GetUpstreamNodeOutputName()->GetTypedValue(
+-                                               0.0f) :
+-                                           TfToken();
++    const TfToken rawUpstreamOut = termSchema.GetUpstreamNodeOutputName() ?
++                                       termSchema.GetUpstreamNodeOutputName()->GetTypedValue(0.0f) :
++                                       TfToken();
++
++    TfToken lookupKey = rawUpstreamOut;
++    const bool isSurfaceTerm = (terminalName == HdMaterialTerminalTokens->surface ||
++                                terminalName == CyclesMaterialTokens->cyclesSurface ||
++                                terminalName == CyclesMaterialTokens->mtlxSurface);
++    const bool isDispTerm = (terminalName == HdMaterialTerminalTokens->displacement ||
++                             terminalName == CyclesMaterialTokens->cyclesDisplacement ||
++                             terminalName == CyclesMaterialTokens->mtlxDisplacement);
++    const bool isVolTerm = (terminalName == HdMaterialTerminalTokens->volume ||
++                            terminalName == CyclesMaterialTokens->cyclesVolume ||
++                            terminalName == CyclesMaterialTokens->mtlxVolume);
++
++    if (_passThroughs.find(rawUpstreamPath) != _passThroughs.end()) {
++      if (isSurfaceTerm) {
++        lookupKey = HdMaterialTerminalTokens->surface;
++      }
++      else if (isDispTerm) {
++        lookupKey = HdMaterialTerminalTokens->displacement;
++      }
++      else if (isVolTerm) {
++        lookupKey = HdMaterialTerminalTokens->volume;
++      }
++    }
++
++    const PassThroughLink resolved = ResolvePassThrough(rawUpstreamPath, lookupKey);
++    const SdfPath &upstreamNodePath = resolved.upstreamNodePath;
++    const TfToken &upstreamOutputName = resolved.upstreamOutputName;
+ 
+     const auto nodeIt = _nodes.find(upstreamNodePath);
+     if (nodeIt == _nodes.end()) {
+-      TF_RUNTIME_ERROR("Could not find terminal node '%s'", upstreamNodePath.GetText());
++      TF_WARN("Could not find terminal node '%s'", upstreamNodePath.GetText());
+       continue;
+     }
+ 
+-    ShaderNode *const node = nodeIt->second.node;
++    ShaderNode *const node = nodeIt->second.outputNode ? nodeIt->second.outputNode :
++                                                         nodeIt->second.node;
+ 
+     const char *inputName = nullptr;
+     const char *outputName = nullptr;
+-    if (terminalName == HdMaterialTerminalTokens->surface ||
+-        terminalName == CyclesMaterialTokens->cyclesSurface)
+-    {
++    if (isSurfaceTerm) {
+       inputName = "Surface";
+-      /* Find default output name based on the node if none is provided. */
+       if (node->type->name == "add_closure" || node->type->name == "mix_closure") {
+         outputName = "Closure";
+       }
+@@ -585,56 +2223,38 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
+         outputName = "BSDF";
+       }
+     }
+-    else if (terminalName == HdMaterialTerminalTokens->displacement ||
+-             terminalName == CyclesMaterialTokens->cyclesDisplacement)
+-    {
+-      if (nodeIt->second.mapping) {
+-        /* Unsupported mapped USD inputs and connections are reported while
+-         * processing the node. */
+-        continue;
+-      }
++    else if (isDispTerm) {
+       inputName = outputName = "Displacement";
+     }
+-    else if (terminalName == HdMaterialTerminalTokens->volume ||
+-             terminalName == CyclesMaterialTokens->cyclesVolume)
+-    {
++    else if (isVolTerm) {
+       inputName = outputName = "Volume";
+     }
+ 
+-    /* For native Cycles nodes we use the upstream output name as is, for
+-     * mapping from e.g. UsdPreviewSurface we need to use the default output
+-     * name that is known to exist. */
+     if (!upstreamOutputName.IsEmpty() && nodeIt->second.mapping == nullptr) {
+       outputName = upstreamOutputName.GetText();
+     }
+ 
+     ShaderInput *const input = inputName ? graph->output()->input(inputName) : nullptr;
+     if (!input) {
+-      TF_WARN("Could not find terminal input '%s.%s'",
+-                       upstreamNodePath.GetText(),
+-                       inputName ? inputName : "<null>");
+       continue;
+     }
+ 
+     ShaderOutput *const output = outputName ? node->output(outputName) : nullptr;
+     if (!output) {
+-      TF_WARN("Could not find terminal output '%s.%s'",
+-                       upstreamNodePath.GetText(),
+-                       outputName ? outputName : "<null>");
+       continue;
+     }
+ 
+     graph->connect(output, input);
+   }
+ 
+-  /* Return no graph if nothing got successfully linked due unsupported nodes,
+-   * avoids the surface becoming transparent then. */
+   bool any_output_linked = false;
+   for (ShaderInput *input : graph->output()->inputs) {
+     any_output_linked |= input->link != nullptr;
+   }
+   if (!any_output_linked) {
+     _nodes.clear();
++    _artisticIors.clear();
++    _passThroughs.clear();
+     return nullptr;
+   }
+ 
+@@ -651,6 +2271,8 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
+   const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+ 
+   _nodes.clear();
++  _artisticIors.clear();
++  _passThroughs.clear();
+ 
+   if (!keep_nodes) {
+     static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_shader);
+diff --git a/src/hydra/material.h b/src/hydra/material.h
+index 7e00ba9b1..7630643d8 100644
+--- a/src/hydra/material.h
++++ b/src/hydra/material.h
+@@ -36,8 +36,38 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
+ 
+  private:
+   struct NodeDesc {
+-    CCL_NS::ShaderNode *node;
+-    const class UsdToCyclesMapping *mapping;
++    CCL_NS::ShaderNode *node = nullptr;
++    /* Optional secondary input/output node for compound expansions (exp_v3, ln_v3, contrast). */
++    CCL_NS::ShaderNode *outputNode = nullptr;
++    const class UsdToCyclesMapping *mapping = nullptr;
++    std::string mtlxType;
++    int extractIndex = 0;
++    /* BSDF layering metadata (MaterialX ND_dielectric_bsdf / ND_sheen_bsdf / ND_mix_bsdf / ND_layer_bsdf). */
++    bool isZeroWeight = false;
++    bool isDielectric = false;
++    bool isSheen = false;
++    float iorValue = 1.5f;
++    float weightValue = 1.0f;
++    /* Compound helper sockets for ND_contrast_float. */
++    CCL_NS::ShaderNode *contrastSub = nullptr;
++    CCL_NS::ShaderNode *contrastMul = nullptr;
++    CCL_NS::ShaderNode *contrastAdd = nullptr;
++  };
++
++  struct ArtisticIorInfo {
++    PXR_NS::GfVec3f reflectivity = PXR_NS::GfVec3f(0.8f, 0.8f, 0.8f);
++    PXR_NS::GfVec3f edgeColor = PXR_NS::GfVec3f(1.0f, 1.0f, 1.0f);
++    bool hasReflectivityConn = false;
++    bool hasEdgeColorConn = false;
++    PXR_NS::SdfPath reflectivityNode;
++    PXR_NS::TfToken reflectivityOut;
++    PXR_NS::SdfPath edgeColorNode;
++    PXR_NS::TfToken edgeColorOut;
++  };
++
++  struct PassThroughLink {
++    PXR_NS::SdfPath upstreamNodePath;
++    PXR_NS::TfToken upstreamOutputName;
+   };
+ 
+   void UpdateParameters(NodeDesc &nodeDesc,
+@@ -49,12 +79,22 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
+   void UpdateConnections(NodeDesc &nodeDesc,
+                          PXR_NS::HdMaterialNodeSchema nodeSchema,
+                          const PXR_NS::SdfPath &nodePath,
++                         PXR_NS::HdMaterialNetworkSchema network,
+                          CCL_NS::ShaderGraph *shaderGraph);
+ 
++  PassThroughLink ResolvePassThrough(const PXR_NS::SdfPath &nodePath,
++                                     const PXR_NS::TfToken &outputName) const;
++
+   unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(PXR_NS::HdMaterialNetworkSchema network);
+ 
+   CCL_NS::Shader *_shader = nullptr;
+   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
++  std::unordered_map<PXR_NS::SdfPath, ArtisticIorInfo, PXR_NS::SdfPath::Hash> _artisticIors;
++  std::unordered_map<PXR_NS::SdfPath,
++                     std::unordered_map<PXR_NS::TfToken, PassThroughLink, PXR_NS::TfToken::HashFunctor>,
++                     PXR_NS::SdfPath::Hash>
++      _passThroughs;
++  std::vector<std::string> _resolvedSearchDirs;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+index f0b40d35f..1156e26ca 100644
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -18,8 +18,9 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
+ {
+   update_render_tile(tile);
+ 
+-  // Update convergence state of all render buffers
+-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
++  // Update convergence state of all render buffers under AOV mutex to avoid racing with Finalize.
++  const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
++  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
+     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+       renderBuffer->SetConverged(true);
+     }
+@@ -30,9 +31,12 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+ {
+   std::vector<float> pixels;
+ 
+-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
++  const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
++  const HdRenderPassAovBinding &displayBinding = _renderParam->GetDisplayAovBindingUnsafe();
++
++  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
+     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+-      if (aovBinding == _renderParam->GetDisplayAovBinding() && renderBuffer->IsResourceUsed()) {
++      if (aovBinding == displayBinding && renderBuffer->IsResourceUsed()) {
+         continue;  // Display AOV binding is already updated by Cycles display driver
+       }
+ 
+@@ -48,8 +52,10 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+           (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
+       {
+         float *const data = static_cast<float *>(renderBuffer->Map());
+-        TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
+-        renderBuffer->Unmap();
++        if (data) {
++          TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
++          renderBuffer->Unmap();
++        }
+       }
+       else {
+         pixels.resize(channels * tile.size.x * tile.size.y);
+@@ -57,13 +63,14 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+           const bool isId = aovBinding.aovName == HdAovTokens->primId ||
+                             aovBinding.aovName == HdAovTokens->elementId ||
+                             aovBinding.aovName == HdAovTokens->instanceId;
+-          renderBuffer->Map();
+-          renderBuffer->WritePixels(pixels.data(),
+-                                    GfVec2i(tile.offset.x, tile.offset.y),
+-                                    GfVec2i(tile.size.x, tile.size.y),
+-                                    channels,
+-                                    isId);
+-          renderBuffer->Unmap();
++          if (renderBuffer->Map()) {
++            renderBuffer->WritePixels(pixels.data(),
++                                      GfVec2i(tile.offset.x, tile.offset.y),
++                                      GfVec2i(tile.size.x, tile.size.y),
++                                      channels,
++                                      isId);
++            renderBuffer->Unmap();
++          }
+         }
+         else {
+           // Do not warn on missing elementId, which is a standard AOV but is not implemented
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+index 1eb7dd853..985a3ab95 100644
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -19,9 +19,12 @@
+ #include "hydra/volume.h"
+ #include "scene/integrator.h"
+ #include "scene/scene.h"
++#include "session/display_driver.h"
++#include "session/output_driver.h"
+ #include "session/session.h"
+ 
+ #include <pxr/base/tf/getenv.h>
++#include <pxr/imaging/hd/resourceRegistry.h>
+ #include <pxr/imaging/hgi/tokens.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -31,6 +34,7 @@ TF_DEFINE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_
+ // clang-format off
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+     (cycles)
++    (mtlx)
+     (openvdbAsset)
+ );
+ // clang-format on
+@@ -123,7 +127,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
+                                    Session *session_,
+                                    const bool keep_nodes)
+-    : HdRenderDelegate()
++    : HdRenderDelegate(), _resourceRegistry(std::make_shared<HdResourceRegistry>())
+ {
+   _renderParam = session_ ? std::make_unique<HdCyclesSession>(session_, keep_nodes) :
+                             std::make_unique<HdCyclesSession>(GetSessionParams(settingsMap));
+@@ -140,7 +144,14 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
+   }
+ }
+ 
+-HdCyclesDelegate::~HdCyclesDelegate() = default;
++HdCyclesDelegate::~HdCyclesDelegate()
++{
++  if (_renderParam && _renderParam->session) {
++    _renderParam->session->cancel(true);
++    _renderParam->session->set_output_driver(nullptr);
++    _renderParam->session->set_display_driver(nullptr);
++  }
++}
+ 
+ void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
+ {
+@@ -183,7 +194,7 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
+ 
+ HdResourceRegistrySharedPtr HdCyclesDelegate::GetResourceRegistry() const
+ {
+-  return HdResourceRegistrySharedPtr();
++  return _resourceRegistry;
+ }
+ 
+ bool HdCyclesDelegate::IsPauseSupported() const
+@@ -316,7 +327,7 @@ TfToken HdCyclesDelegate::GetMaterialBindingPurpose() const
+ 
+ TfTokenVector HdCyclesDelegate::GetMaterialRenderContexts() const
+ {
+-  return {_tokens->cycles};
++  return {_tokens->cycles, _tokens->mtlx};
+ }
+ 
+ VtDictionary HdCyclesDelegate::GetRenderStats() const
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+index 8898fcbb3..769271026 100644
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -96,6 +96,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
+  private:
+   PXR_NS::Hgi *_hgi = nullptr;
+   std::unique_ptr<HdCyclesSession> _renderParam;
++  PXR_NS::HdResourceRegistrySharedPtr _resourceRegistry;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+index 7cdfc0b72..815aaf143 100644
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -49,6 +49,12 @@ HdCyclesRenderPass::~HdCyclesRenderPass()
+ {
+   Session *const session = _renderParam->session;
+   session->cancel(true);
++
++  /* Detach and destroy drivers on the main UI/OpenGL thread while Hgi and the Win32
++   * window context are still alive, rather than deferring destruction to Cycles'
++   * background session thread inside Session::~Session(). */
++  session->set_output_driver(nullptr);
++  session->set_display_driver(nullptr);
+ }
+ 
+ bool HdCyclesRenderPass::IsConverged() const
+@@ -122,7 +128,10 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+     if (const auto *const camera = static_cast<const HdCyclesCamera *>(
+             renderPassState->GetCamera()))
+     {
+-      camera->ApplyCameraSettings(_renderParam, scene->camera);
++      camera->ApplyCameraSettings(_renderParam,
++                                  renderPassState->GetWorldToViewMatrix(),
++                                  renderPassState->GetProjectionMatrix(),
++                                  scene->camera);
+     }
+     else {
+       HdCyclesCamera::ApplyCameraSettings(_renderParam,
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+index 9c5c5587f..d1c1b3eb5 100644
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -188,7 +188,10 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+   scene->delete_nodes(set<Pass *>(scene_passes.begin(), scene_passes.end()));
+ 
+   // Update passes with requested AOV bindings
+-  _aovBindings = aovBindings;
++  {
++    const thread_scoped_lock lock(_aovMutex);
++    _aovBindings = aovBindings;
++  }
+   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+     const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
+     if (cyclesAov == kAovToPass.end()) {
+@@ -209,10 +212,11 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+ 
+ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
+ {
++  const thread_scoped_lock lock(_aovMutex);
++
+   for (HdRenderPassAovBinding &aovBinding : _aovBindings) {
+     if (renderBuffer == aovBinding.renderBuffer) {
+       aovBinding.renderBuffer = nullptr;
+-      break;
+     }
+   }
+ 
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index c3590299f..8cdd3a976 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -57,19 +57,37 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+ 
+   PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
+   {
++    const CCL_NS::thread_scoped_lock lock(_aovMutex);
+     return _displayAovBinding;
+   }
+ 
+   void SetDisplayAovBinding(const PXR_NS::HdRenderPassAovBinding &aovBinding)
+   {
++    const CCL_NS::thread_scoped_lock lock(_aovMutex);
+     _displayAovBinding = aovBinding;
+   }
+ 
+-  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindings() const
++  PXR_NS::HdRenderPassAovBindingVector GetAovBindings() const
+   {
++    const CCL_NS::thread_scoped_lock lock(_aovMutex);
+     return _aovBindings;
+   }
+ 
++  CCL_NS::thread_mutex &GetAovMutex() const
++  {
++    return _aovMutex;
++  }
++
++  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindingsUnsafe() const
++  {
++    return _aovBindings;
++  }
++
++  const PXR_NS::HdRenderPassAovBinding &GetDisplayAovBindingUnsafe() const
++  {
++    return _displayAovBinding;
++  }
++
+   void SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
+ 
+   void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
+@@ -81,6 +99,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+   const bool _ownCyclesSession;
+   double _stageMetersPerUnit = 0.01;
+   PXR_NS::TfToken _stageUpAxis = PXR_NS::TfToken("Y");
++  mutable CCL_NS::thread_mutex _aovMutex;
+   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
+   PXR_NS::HdRenderPassAovBinding _displayAovBinding;
+   CCL_NS::set<CCL_NS::Object *> _deletedObjects;

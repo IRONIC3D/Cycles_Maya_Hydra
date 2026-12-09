@@ -1,0 +1,35 @@
+# Upstream / external repositories and dependencies
+cycles/
+deps/
+Sycles-main/
+
+# Local build and binary staging directories
+build*/
+install*/
+out/
+dist/
+release/
+
+# Compiled binaries and GPU kernels
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.cubin
+*.ptx
+*.zst
+*.zip
+*.7z
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+.vscode/
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
