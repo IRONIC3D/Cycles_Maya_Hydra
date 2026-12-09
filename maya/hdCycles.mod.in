@@ -2,4 +2,5 @@
 PXR_PLUGINPATH_NAME +:= hydra
 PATH +:= hydra
 PYTHONPATH +:= scripts
+XBMLANGPATH +:= icons
 CYCLES_DEVICE = OPTIX

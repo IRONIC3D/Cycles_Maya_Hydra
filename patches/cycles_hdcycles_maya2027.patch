@@ -2914,7 +2914,7 @@ index f0b40d35f..d69bb71ca 100644
  }
  
 diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
-index 1eb7dd853..e1dbc64bb 100644
+index 1eb7dd853..823518631 100644
 --- a/src/hydra/render_delegate.cpp
 +++ b/src/hydra/render_delegate.cpp
 @@ -19,9 +19,12 @@
@@ -2938,7 +2938,80 @@ index 1eb7dd853..e1dbc64bb 100644
      (openvdbAsset)
  );
  // clang-format on
-@@ -123,7 +127,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+@@ -92,16 +96,42 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+   }
+ 
+   // Move to all uppercase for Device::type_from_string
+-  std::transform(deviceType.begin(), deviceType.end(), deviceType.begin(), ::toupper);
++  std::transform(deviceType.begin(), deviceType.end(), deviceType.begin(), [](unsigned char c) {
++    return static_cast<char>(std::toupper(c));
++  });
++
++  // Support single devices ("OPTIX", "CUDA", "CPU") and hybrid combinations ("OPTIX+CPU", "CUDA+CPU")
++  vector<DeviceType> requestedTypes;
++  size_t pos = 0;
++  while (pos < deviceType.size()) {
++    const size_t sep = deviceType.find_first_of("+,; ", pos);
++    const std::string token = (sep == std::string::npos) ? deviceType.substr(pos) :
++                                                           deviceType.substr(pos, sep - pos);
++    pos = (sep == std::string::npos) ? deviceType.size() : (sep + 1);
++    if (token.empty()) {
++      continue;
++    }
++    const DeviceType dt = Device::type_from_string(token.c_str());
++    if (dt != DEVICE_NONE &&
++        std::find(requestedTypes.begin(), requestedTypes.end(), dt) == requestedTypes.end())
++    {
++      requestedTypes.push_back(dt);
++    }
++  }
+ 
+   vector<DeviceInfo> devices;
+-  for (const DeviceInfo &info :
+-       Device::available_devices(DEVICE_MASK(Device::type_from_string(deviceType.c_str()))))
+-  {
+-    if (info.meets_driver_requirement) {
+-      devices.push_back(info);
++  vector<DeviceInfo> gpuDevices;
++  for (const DeviceType dt : requestedTypes) {
++    for (const DeviceInfo &info : Device::available_devices(DEVICE_MASK(dt))) {
++      if (info.meets_driver_requirement) {
++        devices.push_back(info);
++        if (info.type != DEVICE_CPU) {
++          gpuDevices.push_back(info);
++        }
++      }
+     }
+   }
++
+   if (devices.empty()) {
+     devices = Device::available_devices(DEVICE_MASK_CPU);
+     if (!devices.empty()) {
+@@ -109,11 +139,20 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+     }
+   }
+   else {
+-    params.device = Device::get_multi_device(devices, params.threads, params.background);
++    /* When the user explicitly requests hybrid GPU+CPU (e.g. OPTIX+CPU), allow CPU subdevice
++     * threads (leaving 1 thread per GPU) even in interactive viewport sessions. */
++    const bool hasHybridCpu = !gpuDevices.empty() && devices.size() > gpuDevices.size();
++    params.device = Device::get_multi_device(
++        devices, params.threads, params.background || hasHybridCpu);
+   }
+ 
+-  /* Set same device for denoising for now. */
+-  params.denoise_device = params.device;
++  /* Prefer GPU device for denoising when using hybrid GPU+CPU rendering. */
++  if (!gpuDevices.empty()) {
++    params.denoise_device = Device::get_multi_device(gpuDevices, params.threads, params.background);
++  }
++  else {
++    params.denoise_device = params.device;
++  }
+ 
+   return params;
+ }
+@@ -123,7 +162,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
  HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                     Session *session_,
                                     const bool keep_nodes)
@@ -2947,7 +3020,7 @@ index 1eb7dd853..e1dbc64bb 100644
  {
    _renderParam = session_ ? std::make_unique<HdCyclesSession>(session_, keep_nodes) :
                              std::make_unique<HdCyclesSession>(GetSessionParams(settingsMap));
-@@ -140,7 +144,14 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
+@@ -140,7 +179,14 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
    }
  }
  
@@ -2963,7 +3036,7 @@ index 1eb7dd853..e1dbc64bb 100644
  
  void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
  {
-@@ -183,7 +194,7 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
+@@ -183,7 +229,7 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
  
  HdResourceRegistrySharedPtr HdCyclesDelegate::GetResourceRegistry() const
  {
@@ -2972,7 +3045,7 @@ index 1eb7dd853..e1dbc64bb 100644
  }
  
  bool HdCyclesDelegate::IsPauseSupported() const
-@@ -194,12 +205,14 @@ bool HdCyclesDelegate::IsPauseSupported() const
+@@ -194,12 +240,14 @@ bool HdCyclesDelegate::IsPauseSupported() const
  bool HdCyclesDelegate::Pause()
  {
    _renderParam->session->set_pause(true);
@@ -2987,7 +3060,7 @@ index 1eb7dd853..e1dbc64bb 100644
    return true;
  }
  
-@@ -316,7 +329,7 @@ TfToken HdCyclesDelegate::GetMaterialBindingPurpose() const
+@@ -316,7 +364,7 @@ TfToken HdCyclesDelegate::GetMaterialBindingPurpose() const
  
  TfTokenVector HdCyclesDelegate::GetMaterialRenderContexts() const
  {
@@ -2996,7 +3069,7 @@ index 1eb7dd853..e1dbc64bb 100644
  }
  
  VtDictionary HdCyclesDelegate::GetRenderStats() const
-@@ -392,6 +405,21 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+@@ -392,6 +440,21 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
        HdCyclesRenderSettingsTokens->sampleOffset,
        VtValue(0),
    });
@@ -3018,7 +3091,7 @@ index 1eb7dd853..e1dbc64bb 100644
  
    for (const SocketType &socket : scene->integrator->type->inputs) {
      descriptors.push_back({socket.ui_name.string(),
-@@ -432,6 +460,40 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -432,6 +495,40 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
      session->params.use_sample_subset = session->params.sample_subset_offset > 0;
      ++_settingsVersion;
    }
@@ -3059,7 +3132,7 @@ index 1eb7dd853..e1dbc64bb 100644
    else {
      const std::string &keyString = key.GetString();
      if (keyString.rfind("cycles:integrator:", 0) == 0) {
-@@ -470,6 +532,15 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+@@ -470,6 +567,15 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
    if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
      return VtValue((session->params.use_sample_subset) ? session->params.sample_subset_offset : 0);
    }
@@ -3182,7 +3255,7 @@ index 7cdfc0b72..2365f9a0c 100644
  
  void HdCyclesRenderPass::_MarkCollectionDirty() {}
 diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
-index 9c5c5587f..11dbccf38 100644
+index 9c5c5587f..626b464ba 100644
 --- a/src/hydra/session.cpp
 +++ b/src/hydra/session.cpp
 @@ -4,6 +4,7 @@
@@ -3381,7 +3454,7 @@ index 9c5c5587f..11dbccf38 100644
      }
    }
  
-@@ -221,4 +369,242 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
+@@ -221,4 +369,267 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
    }
  }
  
@@ -3571,8 +3644,33 @@ index 9c5c5587f..11dbccf38 100644
 +  const int height = _cachedHeight.load(std::memory_order_relaxed);
 +  const bool useDenoise = _cachedUseDenoise.load(std::memory_order_relaxed);
 +  const std::string displayPass = GetDisplayPass().GetString();
-+  const std::string deviceType = Device::string_from_type(session->params.device.type);
-+  const std::string deviceDesc = session->params.device.description;
++  std::string deviceType = Device::string_from_type(session->params.device.type);
++  std::string deviceDesc = session->params.device.description;
++  if (!session->params.device.multi_devices.empty()) {
++    std::string combinedTypes;
++    std::string combinedNames;
++    for (const DeviceInfo &sub : session->params.device.multi_devices) {
++      const std::string t = Device::string_from_type(sub.type);
++      if (combinedTypes.find(t) == std::string::npos) {
++        if (!combinedTypes.empty()) {
++          combinedTypes += "+";
++        }
++        combinedTypes += t;
++      }
++      if (!sub.description.empty()) {
++        if (!combinedNames.empty()) {
++          combinedNames += " + ";
++        }
++        combinedNames += sub.description;
++      }
++    }
++    if (!combinedTypes.empty()) {
++      deviceType = combinedTypes;
++    }
++    if (!combinedNames.empty()) {
++      deviceDesc = combinedNames;
++    }
++  }
 +  const double memUsedMb = static_cast<double>(stats.mem_used) / (1024.0 * 1024.0);
 +  const double memPeakMb = static_cast<double>(stats.mem_peak) / (1024.0 * 1024.0);
 +  const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(

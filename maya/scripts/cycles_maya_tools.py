@@ -11,6 +11,14 @@ import maya.mel as mel
 HYDRA_RENDERER_ID = "HdCyclesPlugin"
 HYDRA_OVERRIDE_NAME = "mayaHydraRenderOverride_HdCyclesPlugin"
 
+COMPUTE_DEVICES = [
+    ("OptiX", "OPTIX"),
+    ("OptiX + CPU", "OPTIX+CPU"),
+    ("CUDA", "CUDA"),
+    ("CUDA + CPU", "CUDA+CPU"),
+    ("CPU", "CPU"),
+]
+
 SKY_MODELS = [
     ("Multiple Scattering (Nishita)", "multiple_scattering"),
     ("Single Scattering (Nishita)", "single_scattering"),
@@ -91,11 +99,22 @@ def _parse_sky_uri(uri):
     return params
 
 
+def get_icon_path(icon_name):
+    """Resolve a Cycles icon file from the sibling ../icons/ directory."""
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    icons_dir = os.path.normpath(os.path.join(scripts_dir, "..", "icons"))
+    candidate = os.path.join(icons_dir, icon_name)
+    if os.path.isfile(candidate):
+        return candidate.replace("\\", "/")
+    return icon_name
+
+
 def _find_stage_and_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky", create_stage=True):
     import mayaUsd.ufe
     proxies = cmds.ls(type="mayaUsdProxyShape", long=True) or []
     if stage_proxy:
-        stage_proxy = cmds.ls(stage_proxy, long=True)[0]
+        matched = cmds.ls(stage_proxy, long=True) or []
+        stage_proxy = matched[0] if matched else stage_proxy
     elif proxies:
         stage_proxy = proxies[0]
     elif create_stage:
@@ -108,6 +127,110 @@ def _find_stage_and_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky", create
         return None, None
     stage = mayaUsd.ufe.getStage(stage_proxy)
     return stage_proxy, stage
+
+
+def find_existing_physical_sky(stage_proxy=None, prim_path=None):
+    """Search active USD stages for an existing Cycles Physical Sky DomeLight.
+
+    Returns (stage_proxy, stage, prim_path) or (None, None, None) if none exists.
+    Never modifies or overwrites any USD prim.
+    """
+    import mayaUsd.ufe
+    from pxr import UsdLux
+
+    proxies = []
+    if stage_proxy:
+        matched = cmds.ls(stage_proxy, long=True) or []
+        proxies.extend(matched if matched else [stage_proxy])
+    for p in cmds.ls(type="mayaUsdProxyShape", long=True) or []:
+        if p not in proxies:
+            proxies.append(p)
+
+    # First pass: exact prim_path match or explicit cycles:sky? URI DomeLight
+    for proxy in proxies:
+        try:
+            stage = mayaUsd.ufe.getStage(proxy)
+        except Exception:
+            stage = None
+        if not stage:
+            continue
+
+        if prim_path:
+            prim = stage.GetPrimAtPath(prim_path)
+            if prim and prim.IsValid() and prim.IsA(UsdLux.DomeLight):
+                return proxy, stage, str(prim.GetPath())
+
+        for prim in stage.Traverse():
+            if not prim.IsA(UsdLux.DomeLight):
+                continue
+            dome = UsdLux.DomeLight(prim)
+            tf = dome.GetTextureFileAttr().Get()
+            uri = (tf.path or tf.resolvedPath) if tf else ""
+            if uri.startswith("cycles:sky?"):
+                return proxy, stage, str(prim.GetPath())
+
+    # Second pass: DomeLight named CyclesPhysicalSky even if texture URI was cleared
+    for proxy in proxies:
+        try:
+            stage = mayaUsd.ufe.getStage(proxy)
+        except Exception:
+            stage = None
+        if not stage:
+            continue
+        for prim in stage.Traverse():
+            if prim.IsA(UsdLux.DomeLight) and prim.GetName() == "CyclesPhysicalSky":
+                return proxy, stage, str(prim.GetPath())
+
+    return None, None, None
+
+
+def read_physical_sky_state(stage_proxy=None, prim_path=None):
+    """Read existing Physical Sky parameters without modifying the stage.
+
+    Returns (stage_proxy, stage, prim_path, params_dict, intensity, exposure).
+    If no sky exists yet, stage/prim_path will be None and defaults are returned.
+    """
+    from pxr import UsdLux
+
+    cur = _parse_sky_uri("")
+    cur_intensity = 0.25
+    cur_exposure = -2.0
+
+    found_proxy, found_stage, found_path = find_existing_physical_sky(
+        stage_proxy=stage_proxy, prim_path=prim_path
+    )
+    if found_stage and found_path:
+        prim = found_stage.GetPrimAtPath(found_path)
+        if prim and prim.IsValid():
+            dome = UsdLux.DomeLight(prim)
+            tf = dome.GetTextureFileAttr().Get()
+            if tf:
+                uri = tf.path or tf.resolvedPath or ""
+                if uri:
+                    cur = _parse_sky_uri(uri)
+            iv = dome.GetIntensityAttr().Get()
+            if iv is not None:
+                cur_intensity = float(iv)
+            ev = dome.GetExposureAttr().Get()
+            if ev is not None:
+                cur_exposure = float(ev)
+    return found_proxy, found_stage, found_path, cur, cur_intensity, cur_exposure
+
+
+def ensure_physical_sky(stage_proxy=None, prim_path="/CyclesPhysicalSky"):
+    """Find an existing Cycles Physical Sky or create one with defaults ONLY if none exists.
+
+    Returns (stage_proxy, stage, prim_path). Never resets an existing sky.
+    """
+    found_proxy, found_stage, found_path = find_existing_physical_sky(
+        stage_proxy=stage_proxy, prim_path=prim_path
+    )
+    if found_stage and found_path:
+        return found_proxy, found_stage, found_path
+
+    proxy, stage = _find_stage_and_sky(stage_proxy=stage_proxy, prim_path=prim_path, create_stage=True)
+    create_physical_sky(stage_proxy=proxy, prim_path=prim_path)
+    return proxy, stage, prim_path
 
 
 def _unique_prim_path(stage, base_path):
@@ -281,10 +404,14 @@ def create_distant_light(stage_proxy=None, angle=0.53, intensity=3.0, exposure=0
 
 
 def set_device(device="OPTIX", refresh_viewport=True):
-    """Switch Cycles compute device ('OPTIX', 'CUDA', or 'CPU')."""
-    device = device.upper()
+    """Switch Cycles compute device ('OPTIX', 'OPTIX+CPU', 'CUDA', 'CUDA+CPU', or 'CPU')."""
+    device = device.strip().upper().replace(" ", "")
     os.environ["CYCLES_DEVICE"] = device
     print(f"[hdCycles] Set CYCLES_DEVICE = {device}")
+    try:
+        cmds.inViewMessage(amg=f"Cycles Device: <hl>{device}</hl>", pos="topCenter", fade=True)
+    except Exception:
+        pass
     if refresh_viewport:
         for panel in cmds.getPanel(type="modelPanel") or []:
             override = cmds.modelEditor(panel, q=True, rendererOverrideName=True)
