@@ -1,18 +1,56 @@
-# Cycles for Maya 2027 (`hdCycles`)
+# Cycles for Maya 2027 (`Cycles_Maya_Hydra`)
 
-Blender Cycles integrated into **Autodesk Maya 2027** via the Hydra Render Delegate (`hdCycles`) and `mayaHydra` (OpenUSD `25.11` / MayaUSD `0.38.0`).
+Welcome! This project brings **Blender's Cycles** path-tracing render engine natively into **Autodesk Maya 2027** using Maya's **Hydra (`mayaHydra`)** viewport architecture and **LookdevX / MaterialX** shading pipeline.
 
-> This repository tracks **only** our Maya 2027 integration code, CMake modules, patches against upstream `blender/cycles`, and Maya UI/tooling scripts. Upstream Cycles sources, third-party dependencies, and compiled binaries are excluded (packaged separately for GitHub Releases).
+The goal is to give Maya artists a fast, open-source, physically based GPU/CPU viewport renderer that works directly with modern USD stages, LookdevX MaterialX graphs, and Maya's native scene objects — without needing a separate scene exporter or jumping back and forth between DCCs.
 
-## Features
+> **Repository scope:** This repository contains **only** the Maya 2027 integration code, CMake modules, patches against upstream `blender/cycles`, and Maya UI/tooling scripts. Upstream Cycles sources, third-party dependencies, and compiled binaries are excluded here and distributed separately via GitHub Releases.
 
-- **GPU & CPU Rendering:** OptiX, CUDA (`sm_86`), and CPU backends with live device switching.
-- **MaterialX 1.39 & LookdevX Support:** Full translation of MaterialX BSDF graphs (`ND_surface`, `ND_layer_bsdf`, `ND_mix_bsdf`, `ND_oren_nayar_diffuse_bsdf`, `ND_dielectric_bsdf`, `ND_conductor_bsdf` + `ND_artistic_ior` F82 metallic, `ND_sheen_bsdf`, `ND_open_pbr_surface`, `ND_standard_surface`), `<UDIM>` auto-discovery anchored to loaded USD/MaterialX layers, `uvtiling`/`uvoffset`, and automatic sRGB vs raw-data colorspace handling.
-- **Maya Native Materials (`mayaHydra` → `UsdPreviewSurface`):** Proper handling of matte Maya `openPBRSurface` (`specularWeight = 0`) and `lambert` without stray grazing Fresnel reflections.
-- **Physical Sky & Sun:** Cycles Nishita (`multiple_scattering` / `single_scattering`), Hosek-Wilkie, and Preetham sky models via `UsdLuxDomeLight` (`cycles:sky?...`) with Maya Y-up alignment, viewport Y-rotation azimuth control, and analytical sun-disc guiding (`use_sun_guiding = true`, firefly-free).
-- **Exact Maya Camera Framing:** Matches Maya Viewport 2.0 & Arnold Film Fit, Overscan, Resolution Gate, and 2D Pan/Zoom while preserving physical DOF and camera motion blur.
-- **Stable Viewport Switching:** Thread-safe AOV buffer synchronization and main-thread OpenGL/Hgi teardown for clean Cycles ↔ Viewport 2.0 switching.
-- **Native Maya Integration:** Auto-loaded `Cycles` top-level menu, `Cycles` shelf tab, live **Cycles Render Settings** window (Sampling, Denoising, Light Paths, Clamping, Fast GI), and **Physical Sky & Sun Controls** window.
+---
+
+## What It Currently Supports
+
+- **Interactive Viewport Rendering (`(Technology Preview) Hydra Cycles`)**
+  - Clean switching between **Hydra Cycles** and **Maya Viewport 2.0** (no context/teardown crashes).
+  - Exact Maya camera framing match (Film Fit, Overscan, Resolution Gate, 2D Pan/Zoom, physical DOF, and camera motion samples).
+- **GPU & CPU Backends**
+  - **NVIDIA OptiX (GPU)**, **CUDA (GPU)**, and **CPU** rendering with live device switching from the Maya UI.
+- **Materials & Shading (LookdevX / MaterialX 1.39 + Maya Native)**
+  - **MaterialX BSDF Graphs:** `ND_surface`, `ND_layer_bsdf` (dielectric clearcoat, masked layers, energy-conserving sheen), `ND_mix_bsdf`, `ND_oren_nayar_diffuse_bsdf`, `ND_burley_diffuse_bsdf`, `ND_dielectric_bsdf`, `ND_conductor_bsdf` + `ND_artistic_ior` (F82 metallic), `ND_sheen_bsdf`.
+  - **MaterialX Monolithic Shaders:** `ND_open_pbr_surface` and `ND_standard_surface`.
+  - **MaterialX Utility & Texture Nodes:** `<UDIM>` auto-discovery anchored to loaded USD/MaterialX layers, `ND_image_*`, `ND_tiledimage_*` (`uvtiling` / `uvoffset`), `ND_normalmap`, `ND_bump`, `ND_displacement`, math/vector/color/geometry ops (`exp`, `ln`, `contrast`, `remap`, `clamp`, `invert`, `mix`, `extract`/`separate`/`combine`, `viewdirection`, `normal`, `dotproduct`, `rotate3d`, noise).
+  - **Automatic Colorspace Handling:** sRGB → linear decoding for 8-bit PNG/JPG color textures and raw/linear handling for normal, roughness, and mask data maps.
+  - **Maya Native Materials (`mayaHydra` → `UsdPreviewSurface`):** Maya `openPBRSurface`, `standardSurface`, `lambert`, `blinn`, and `phong` (including proper matte `specularWeight = 0` response without stray grazing reflections).
+- **Lighting & Physical Sky**
+  - Standard USD lights: `DomeLight` (HDRI/EXR), `RectLight` (Area), `SphereLight`, `DiskLight`, and `DistantLight` (Sun).
+  - **Cycles Physical Sky & Sun:** Nishita (`Multiple Scattering` & `Single Scattering`), `Hosek-Wilkie`, and `Preetham` sky models with Maya Y-up horizon alignment, viewport Y-rotation azimuth control, and analytical sun-disc importance sampling (firefly-free).
+- **Maya UI & Controls**
+  - Auto-loaded **`Cycles` top-level menu** and **`Cycles` shelf** on Maya startup (`userSetup.py`).
+  - **Cycles Render Settings window:** live controls for Compute Device, Sampling & Presets, Adaptive Sampling, Denoising (`OptiX` / `OpenImageDenoise`), Light Path Bounces, Clamping & Caustics, and Fast GI / AO.
+  - **Cycles Physical Sky & Sun Controls window:** live sliders for sky model, sun disc/elevation/rotation/size/intensity, exposure, altitude, air, aerosol, and ozone.
+
+---
+
+## Known Limitations
+
+- **Windows & Maya 2027 Only (for now):** Currently built and tested on Windows x64 with Maya 2027, MayaUSD `0.38.0` (OpenUSD `25.11`), CUDA `13.5+` (`sm_86`), and OptiX `9.1+`.
+- **Interactive Viewport Focus:** Built around interactive Hydra viewport rendering; standalone batch/render-farm CLI rendering (`Render.exe`) and full Maya Render View / AOV multi-layer EXR export workflows are not yet complete.
+- **Maya Native Lights & Shaders:** Native Maya/Arnold lights and complex Maya Hypershade networks only transfer what `mayaHydra` bridges into Hydra; for full fidelity, use USD lights (`UsdLux`) and LookdevX / MaterialX shaders.
+- **Physical Sky Attribute Editor:** Because `UsdImagingLightAdapter` strips custom attributes from `UsdLuxDomeLight`, Cycles sky parameters are encoded via `texture:file` (`cycles:sky?...`) and edited through the **Cycles Physical Sky & Sun Controls** UI rather than Maya's default Attribute Editor.
+- **MaterialX Coverage:** Covers the core MaterialX 1.39 BSDF/OpenPBR/StandardSurface node set (verified on complex multi-layer benchmarks like ASWF `MaterialXTeapotLion-1.0`), but exotic/custom MaterialX nodes, OSL shaders, and full subsurface/anisotropic tangent-rotation edge cases may still need mapping work.
+- **GPU Architecture Targeting:** Current prebuilt kernels target NVIDIA Ampere+ (`sm_86`) and OptiX; older CUDA architectures, AMD HIP, and Intel oneAPI are not yet packaged.
+
+---
+
+## Future Work / Roadmap
+
+- [ ] **Render Settings & AOV Pipeline:** Multi-pass AOV viewer (Albedo, Normal, Depth, Crypto/ID, Light Groups), Render View / Render-to-Disk EXR output, and Maya batch rendering support.
+- [ ] **Deeper LookdevX & Cycles Native Nodes:** Native Cycles shader node definitions in LookdevX, OSL support, and expanded MaterialX 1.39 coverage (subsurface, thin-film, transmission/dispersion, procedural noises).
+- [ ] **Volumes & Geometry:** Full OpenVDB volume shading, true adaptive subdivision & micro-displacement, curves/hair (`PrincipledHairBsdf`), and point cloud / Bifrost instancing polish.
+- [ ] **Expanded Light Tooling:** Native Maya-friendly light manipulators/locators for Cycles Physical Sky, IES light profiles, portal lights, and Light Linking support.
+- [ ] **Broader Hardware & Packaging:** Multi-architecture CUDA kernel builds, automated CI build/release packaging (`.zip` + installer), and Linux support.
+
+---
 
 ## Repository Layout
 
@@ -65,7 +103,7 @@ scripts/
 
 ## Maintainer Workflow
 
-To refresh the patch and sync scripts before committing:
+All new work is developed on feature branches and merged into `main` once tested and verified. To refresh the patch and sync scripts before committing:
 ```powershell
 .\scripts\sync_repo.ps1
 ```
