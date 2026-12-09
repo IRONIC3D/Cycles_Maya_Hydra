@@ -1,4 +1,4 @@
-"""Maya Menu, Shelf, Physical Sky UI, and Render Settings UI for Cycles (hdCycles)."""
+"""Maya Menu, Shelf, Live Monitor, Physical Sky UI, and Render Settings UI for Cycles (hdCycles)."""
 
 import os
 import maya.cmds as cmds
@@ -11,24 +11,28 @@ MENU_NAME = "CyclesMainMenu"
 SHELF_NAME = "Cycles"
 SKY_WIN_NAME = "CyclesPhysicalSkyUI"
 SETTINGS_WIN_NAME = "CyclesRenderSettingsUI"
+MONITOR_WIN_NAME = "CyclesLiveMonitorUI"
 
+# Exact integer enum values from cycles/src/device/denoise.h
 DENOISER_TYPES = [
-    ("OptiX (GPU)", "optix"),
-    ("OpenImageDenoise", "openimagedenoise"),
-    ("None", "none"),
+    ("OptiX (GPU)", 2),
+    ("OpenImageDenoise", 4),
+    ("None", 0),
 ]
 
 DENOISER_PREFILTERS = [
-    ("Accurate", "accurate"),
-    ("Fast", "fast"),
-    ("None", "none"),
+    ("Accurate", 3),
+    ("Fast", 2),
+    ("None", 1),
 ]
 
 DENOISER_QUALITIES = [
-    ("High", "high"),
-    ("Balanced", "balanced"),
-    ("Fast", "fast"),
+    ("High", 1),
+    ("Balanced", 2),
+    ("Fast", 3),
 ]
+
+_MONITOR_TIMER = None
 
 
 # ---------------------------------------------------------------------------
@@ -159,11 +163,192 @@ def show_sky_ui(prim_path="/CyclesPhysicalSky"):
 
 
 # ---------------------------------------------------------------------------
+# Live Render Monitor & AOV Bar
+# ---------------------------------------------------------------------------
+
+def _stop_monitor_timer():
+    global _MONITOR_TIMER
+    if _MONITOR_TIMER is not None:
+        try:
+            _MONITOR_TIMER.stop()
+            _MONITOR_TIMER.deleteLater()
+        except Exception:
+            pass
+        _MONITOR_TIMER = None
+
+
+def _fmt_duration(seconds):
+    try:
+        secs = max(0.0, float(seconds))
+    except Exception:
+        return "0.0s"
+    if secs < 60.0:
+        return f"{secs:.1f}s"
+    mins, rem = divmod(int(secs), 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m {rem:02d}s"
+
+
+def show_monitor_ui():
+    """Open the compact floating Cycles Live Monitor & AOV Switcher window."""
+    global _MONITOR_TIMER
+
+    tools.ensure_render_globals()
+    _stop_monitor_timer()
+
+    if cmds.window(MONITOR_WIN_NAME, exists=True):
+        cmds.deleteUI(MONITOR_WIN_NAME)
+
+    win = cmds.window(
+        MONITOR_WIN_NAME,
+        title="Cycles Live Monitor & AOV",
+        widthHeight=(410, 215),
+        sizeable=True,
+        closeCommand=lambda *_: _stop_monitor_timer(),
+    )
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6, columnAttach=("both", 10))
+    cmds.separator(height=4, style="none")
+
+    header_lbl = cmds.text(label="Device: --  |  Resolution: --", align="left", font="boldLabelFont")
+    progress_bar = cmds.progressBar(maxValue=100, width=380, height=18, progress=0)
+    status_lbl = cmds.text(label="Status: Waiting for Cycles viewport...", align="left")
+    mem_lbl = cmds.text(label="Memory: --  |  Denoise: --", align="left")
+
+    cmds.separator(height=4, style="in")
+
+    updating_ui = {"busy": False}
+
+    def _on_aov_change(*_):
+        if updating_ui["busy"]:
+            return
+        idx = cmds.optionMenu(aov_menu, q=True, select=True) - 1
+        if 0 <= idx < len(tools.DISPLAY_PASSES):
+            tools.set_display_pass(tools.DISPLAY_PASSES[idx][1])
+
+    aov_menu = cmds.optionMenu(label="Display AOV  ", changeCommand=_on_aov_change)
+    for label, _ in tools.DISPLAY_PASSES:
+        cmds.menuItem(label=label)
+
+    cur_pass = tools.get_display_pass()
+    for i, (_, key) in enumerate(tools.DISPLAY_PASSES):
+        if key == cur_pass:
+            cmds.optionMenu(aov_menu, e=True, select=i + 1)
+            break
+
+    cmds.rowLayout(numberOfColumns=5, adjustableColumn=3, columnWidth5=(76, 86, 118, 56, 46))
+    pause_btn = cmds.button(label="Pause", command=lambda *_: (tools.toggle_pause(), _poll_stats()))
+    denoise_btn = cmds.button(label="Denoise", command=lambda *_: (tools.toggle_denoiser(), _poll_stats()))
+    cmds.button(
+        label="Save EXR / PNG...",
+        backgroundColor=(0.24, 0.42, 0.56),
+        command=lambda *_: tools.save_snapshot(),
+    )
+    cmds.button(label="Settings", command=lambda *_: show_render_settings_ui())
+    cmds.button(label="Sky", command=lambda *_: show_sky_ui())
+    cmds.setParent("..")
+
+    cmds.separator(height=4, style="none")
+
+    def _poll_stats():
+        if not cmds.window(MONITOR_WIN_NAME, exists=True):
+            _stop_monitor_timer()
+            return
+
+        stats = tools.read_render_stats()
+        if not stats:
+            cmds.text(header_lbl, e=True, label="Device: --  |  Idle (activate Hydra Cycles viewport)")
+            cmds.progressBar(progress_bar, e=True, progress=0)
+            cmds.text(status_lbl, e=True, label="Status: Waiting for Cycles render session...")
+            cmds.text(mem_lbl, e=True, label="Memory: --  |  Denoise: --")
+            return
+
+        active = bool(stats.get("active", False))
+        dev_type = stats.get("device_type", "CPU")
+        dev_name = stats.get("device_name", "")
+        width = int(stats.get("width", 0))
+        height = int(stats.get("height", 0))
+        samples = int(stats.get("samples", 0))
+        max_samples = int(stats.get("max_samples", 0))
+        pct = max(0.0, min(100.0, float(stats.get("percent_done", 0.0))))
+        rtime = float(stats.get("render_time", 0.0))
+        eta = float(stats.get("remaining_time", 0.0))
+        mem_used = float(stats.get("mem_used_mb", 0.0))
+        mem_peak = float(stats.get("mem_peak_mb", 0.0))
+        paused = bool(stats.get("paused", False))
+        converged = bool(stats.get("converged", False))
+        denoise_on = bool(stats.get("use_denoise", False))
+        dpass = str(stats.get("display_pass", "combined")).lower()
+
+        res_str = f"{width}x{height}" if (width > 0 and height > 0) else "--"
+        dev_short = dev_name if dev_name else dev_type
+        if len(dev_short) > 34:
+            dev_short = dev_short[:31] + "..."
+        cmds.text(header_lbl, e=True, label=f"{dev_type} ({dev_short})  |  {res_str}")
+
+        if not active:
+            cmds.progressBar(progress_bar, e=True, progress=0)
+            cmds.text(status_lbl, e=True, label="Status: Idle (Viewport 2.0 or inactive)")
+        else:
+            cmds.progressBar(progress_bar, e=True, progress=int(round(pct)))
+            if paused:
+                state = "Paused"
+            elif converged or pct >= 99.9:
+                state = "Done"
+            else:
+                state = "Rendering"
+            eta_part = f"  |  ETA {_fmt_duration(eta)}" if (state == "Rendering" and eta > 0.1) else ""
+            cmds.text(
+                status_lbl,
+                e=True,
+                label=f"{state}: Sample {samples} / {max_samples} ({pct:.1f}%)  |  {_fmt_duration(rtime)}{eta_part}",
+            )
+
+        cmds.text(
+            mem_lbl,
+            e=True,
+            label=f"Mem: {mem_used:.1f} MB (Peak {mem_peak:.1f} MB)  |  Denoise: {'ON' if denoise_on else 'OFF'}",
+        )
+        cmds.button(pause_btn, e=True, label=("Resume" if paused else "Pause"))
+        cmds.button(denoise_btn, e=True, label=("Denoise: ON" if denoise_on else "Denoise: OFF"))
+
+        updating_ui["busy"] = True
+        try:
+            for i, (_, key) in enumerate(tools.DISPLAY_PASSES):
+                if key == dpass:
+                    if cmds.optionMenu(aov_menu, q=True, select=True) != i + 1:
+                        cmds.optionMenu(aov_menu, e=True, select=i + 1)
+                    break
+        finally:
+            updating_ui["busy"] = False
+
+    _poll_stats()
+
+    try:
+        try:
+            from PySide6 import QtCore
+        except ImportError:
+            from PySide2 import QtCore
+
+        timer = QtCore.QTimer()
+        timer.setInterval(400)
+        timer.timeout.connect(_poll_stats)
+        timer.start()
+        _MONITOR_TIMER = timer
+    except Exception as exc:
+        cmds.warning(f"[hdCycles] Live Monitor auto-refresh unavailable: {exc}")
+
+    cmds.showWindow(win)
+    return win
+
+
+# ---------------------------------------------------------------------------
 # Cycles Render Settings Window
 # ---------------------------------------------------------------------------
 
 def show_render_settings_ui():
-    """Open the Cycles Render Settings window (Sampling, Denoising, Light Paths, Clamping, GI)."""
+    """Open the Cycles Render Settings window (AOVs, Snapshot, Sampling, Denoising, Light Paths, Clamping, GI)."""
     tools.ensure_render_globals()
 
     if cmds.window(SETTINGS_WIN_NAME, exists=True):
@@ -172,7 +357,7 @@ def show_render_settings_ui():
     win = cmds.window(
         SETTINGS_WIN_NAME,
         title="Cycles Render Settings",
-        widthHeight=(420, 680),
+        widthHeight=(430, 740),
         sizeable=True,
     )
     cmds.scrollLayout(horizontalScrollBarThickness=0, childResizable=True)
@@ -184,7 +369,7 @@ def show_render_settings_ui():
         return default if val is None else val
 
     # --- Device & Viewport ---
-    cmds.frameLayout(label="Device & Viewport", collapsable=True, collapse=False, marginHeight=6, marginWidth=6)
+    cmds.frameLayout(label="Device, Viewport & AOV Output", collapsable=True, collapse=False, marginHeight=6, marginWidth=6)
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     cmds.rowLayout(numberOfColumns=3, adjustableColumn=1, columnWidth3=(125, 125, 125))
     cur_dev = os.environ.get("CYCLES_DEVICE", "OPTIX").upper()
@@ -201,10 +386,36 @@ def show_render_settings_ui():
         command=lambda *_: (tools.set_device("CPU"), show_render_settings_ui()),
     )
     cmds.setParent("..")
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(190, 190))
+    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(195, 195))
     cmds.button(label="Activate Cycles Viewport", command=lambda *_: tools.activate_cycles_viewport())
     cmds.button(label="Switch to Viewport 2.0", command=lambda *_: tools.activate_viewport2())
     cmds.setParent("..")
+
+    cur_aov = str(_get("cycles:display_pass", "combined")).lower()
+
+    def _on_settings_aov(*_):
+        idx = cmds.optionMenu(settings_aov_menu, q=True, select=True) - 1
+        if 0 <= idx < len(tools.DISPLAY_PASSES):
+            tools.set_display_pass(tools.DISPLAY_PASSES[idx][1])
+
+    settings_aov_menu = cmds.optionMenu(label="Viewport AOV  ", changeCommand=_on_settings_aov)
+    for lbl, _ in tools.DISPLAY_PASSES:
+        cmds.menuItem(label=lbl)
+    for i, (_, val) in enumerate(tools.DISPLAY_PASSES):
+        if val == cur_aov:
+            cmds.optionMenu(settings_aov_menu, e=True, select=i + 1)
+            break
+
+    cmds.rowLayout(numberOfColumns=3, adjustableColumn=2, columnWidth3=(115, 155, 115))
+    cmds.button(label="Pause / Resume", command=lambda *_: tools.toggle_pause())
+    cmds.button(
+        label="Save Snapshot (EXR / PNG)...",
+        backgroundColor=(0.24, 0.42, 0.56),
+        command=lambda *_: tools.save_snapshot(),
+    )
+    cmds.button(label="Live Monitor...", command=lambda *_: show_monitor_ui())
+    cmds.setParent("..")
+
     cmds.setParent("..")
     cmds.setParent("..")
 
@@ -249,7 +460,7 @@ def show_render_settings_ui():
         return ctrl
 
     def _option_menu(label, key, items, default):
-        cur_val = str(_get(key, default)).lower()
+        cur_val = _get(key, default)
 
         def _on_change(*_):
             idx = cmds.optionMenu(menu, q=True, select=True) - 1
@@ -260,7 +471,7 @@ def show_render_settings_ui():
         for lbl, _ in items:
             cmds.menuItem(label=lbl)
         for i, (_, val) in enumerate(items):
-            if val == cur_val:
+            if val == cur_val or str(val).lower() == str(cur_val).lower():
                 cmds.optionMenu(menu, e=True, select=i + 1)
                 break
         return menu
@@ -293,11 +504,11 @@ def show_render_settings_ui():
     cmds.frameLayout(label="Denoising", collapsable=True, collapse=False, marginHeight=6, marginWidth=6)
     cmds.columnLayout(adjustableColumn=True, rowSpacing=4)
     _checkbox("Use Denoiser", "cycles:integrator:use_denoise", False)
-    _option_menu("Denoiser Type", "cycles:integrator:denoiser_type", DENOISER_TYPES, "openimagedenoise")
+    _option_menu("Denoiser Type", "cycles:integrator:denoiser_type", DENOISER_TYPES, 4)
     _checkbox("Denoise on GPU", "cycles:integrator:denoise_use_gpu", True)
     _int_slider("Start Sample", "cycles:integrator:denoise_start_sample", 0, 64, 1024, 0)
-    _option_menu("Prefilter", "cycles:integrator:denoiser_prefilter", DENOISER_PREFILTERS, "accurate")
-    _option_menu("Quality", "cycles:integrator:denoiser_quality", DENOISER_QUALITIES, "high")
+    _option_menu("Prefilter", "cycles:integrator:denoiser_prefilter", DENOISER_PREFILTERS, 3)
+    _option_menu("Quality", "cycles:integrator:denoiser_quality", DENOISER_QUALITIES, 1)
     cmds.setParent("..")
     cmds.setParent("..")
 
@@ -371,7 +582,12 @@ def install_menu():
         command=lambda *_: tools.activate_viewport2(),
     )
 
-    cmds.menuItem(divider=True, dividerLabel="Controls & Settings")
+    cmds.menuItem(divider=True, dividerLabel="Controls & Output")
+    cmds.menuItem(
+        label="Live Render Monitor & AOV Bar...",
+        annotation="Open floating Cycles progress bar, stats HUD, AOV switcher, and snapshot controls",
+        command=lambda *_: show_monitor_ui(),
+    )
     cmds.menuItem(
         label="Cycles Render Settings...",
         annotation="Open Cycles Sampling, Denoising, Light Paths, and Clamping controls",
@@ -383,10 +599,30 @@ def install_menu():
         command=lambda *_: show_sky_ui(),
     )
     cmds.menuItem(
+        label="Save Snapshot (EXR / PNG)...",
+        annotation="Save current Cycles viewport buffer directly to 32-bit EXR or 8-bit PNG/JPG",
+        command=lambda *_: tools.save_snapshot(),
+    )
+    cmds.menuItem(
+        label="Pause / Resume Render",
+        annotation="Pause or resume Cycles interactive rendering without resetting samples",
+        command=lambda *_: tools.toggle_pause(),
+    )
+    cmds.menuItem(
         label="Toggle Denoiser",
         annotation="Toggle Cycles viewport denoiser on/off",
         command=lambda *_: tools.toggle_denoiser(),
     )
+
+    aov_sub = cmds.menuItem(label="Display AOV", subMenu=True, tearOff=True)
+    for lbl, key in tools.DISPLAY_PASSES:
+        cmds.menuItem(
+            label=lbl,
+            parent=aov_sub,
+            command=lambda *_, k=key: tools.set_display_pass(k),
+        )
+    cmds.setParent(menu, menu=True)
+
     cmds.menuItem(
         label="Native Hydra Cycles Options...",
         annotation="Open Maya's built-in Hydra Cycles options window",
@@ -449,8 +685,26 @@ SHELF_BUTTONS = [
         "import cycles_maya_tools; cycles_maya_tools.toggle_cycles_viewport()",
     ),
     (
+        "Monitor",
+        "Open Cycles Live Render Monitor, Progress HUD & AOV Bar",
+        "renderView.png",
+        "import cycles_maya_ui; cycles_maya_ui.show_monitor_ui()",
+    ),
+    (
+        "Snap",
+        "Save Cycles Render Snapshot (32-bit EXR or 8-bit PNG/JPG)",
+        "camera.png",
+        "import cycles_maya_tools; cycles_maya_tools.save_snapshot()",
+    ),
+    (
+        "Pause",
+        "Pause / Resume active Cycles viewport render",
+        "pause.png",
+        "import cycles_maya_tools; cycles_maya_tools.toggle_pause()",
+    ),
+    (
         "Settings",
-        "Open Cycles Render Settings (Samples, Denoiser, Bounces, Clamping)",
+        "Open Cycles Render Settings (AOVs, Samples, Denoiser, Bounces, Clamping)",
         "renderGlobals.png",
         "import cycles_maya_ui; cycles_maya_ui.show_render_settings_ui()",
     ),

@@ -1,6 +1,8 @@
 """Helper utilities for Cycles (hdCycles) in Maya 2027."""
 
+import json
 import os
+import tempfile
 import urllib.parse
 import maya.cmds as cmds
 import maya.mel as mel
@@ -15,6 +17,33 @@ SKY_MODELS = [
     ("Hosek-Wilkie", "hosek_wilkie"),
     ("Preetham", "preetham"),
 ]
+
+DISPLAY_PASSES = [
+    ("Beauty (Combined)", "combined"),
+    ("Diffuse Color (Albedo)", "diffuse_color"),
+    ("Diffuse Direct", "diffuse_direct"),
+    ("Diffuse Indirect", "diffuse_indirect"),
+    ("Glossy Color", "glossy_color"),
+    ("Glossy Direct", "glossy_direct"),
+    ("Glossy Indirect", "glossy_indirect"),
+    ("Transmission Color", "transmission_color"),
+    ("Transmission Direct", "transmission_direct"),
+    ("Transmission Indirect", "transmission_indirect"),
+    ("Emission", "emission"),
+    ("Background", "background"),
+    ("Ambient Occlusion (AO)", "ao"),
+    ("Normal", "normal"),
+    ("Depth (Z)", "depth"),
+    ("Mist", "mist"),
+    ("Position (World)", "position"),
+    ("UV", "uv"),
+    ("Roughness", "roughness"),
+    ("Denoising Albedo", "denoising_albedo"),
+    ("Denoising Normal", "denoising_normal"),
+    ("Sample Count", "sample_count"),
+]
+
+_DISPLAY_PASS_LABELS = {key: label for label, key in DISPLAY_PASSES}
 
 
 def _build_sky_uri(sky_type="multiple_scattering", sun_disc=True, sun_size=0.545,
@@ -389,6 +418,118 @@ def toggle_denoiser():
     return new_val
 
 
+def get_display_pass():
+    """Return the active Cycles viewport display pass token (e.g. 'combined', 'normal')."""
+    val = get_render_setting("cycles:display_pass", "combined")
+    return str(val).lower() if val else "combined"
+
+
+def set_display_pass(pass_name="combined"):
+    """Switch the live Cycles viewport display pass / AOV."""
+    ensure_render_globals()
+    pass_key = str(pass_name).strip().lower() or "combined"
+    if set_render_setting("cycles:display_pass", pass_key):
+        label = _DISPLAY_PASS_LABELS.get(pass_key, pass_key)
+        cmds.inViewMessage(amg=f"Cycles AOV: <hl>{label}</hl>", pos="topCenter", fade=True)
+        return True
+    return False
+
+
+def is_paused():
+    """Return whether Cycles viewport rendering is currently paused."""
+    stats = read_render_stats()
+    if stats and stats.get("active"):
+        return bool(stats.get("paused", False))
+    return bool(get_render_setting("cycles:paused", False))
+
+
+def set_paused(paused):
+    """Pause or resume Cycles interactive rendering without resetting samples."""
+    ensure_render_globals()
+    paused = bool(paused)
+    if set_render_setting("cycles:paused", paused, refresh=True):
+        state = "Paused" if paused else "Resumed"
+        cmds.inViewMessage(amg=f"Cycles Render: <hl>{state}</hl>", pos="topCenter", fade=True)
+        return True
+    return False
+
+
+def toggle_pause():
+    """Toggle pause/resume on the active Cycles viewport render."""
+    new_state = not is_paused()
+    set_paused(new_state)
+    return new_state
+
+
+def save_snapshot(file_path=None):
+    """Save the current Cycles viewport render buffer directly to EXR, PNG, JPG, TIF, or HDR.
+
+    .exr / .hdr files are written as full 32-bit float linear RGBA; .png / .jpg / .tif
+    files are converted linear -> sRGB 8-bit. Does not reset the ongoing render.
+    """
+    ensure_render_globals()
+
+    if not file_path:
+        picked = cmds.fileDialog2(
+            fileMode=0,
+            caption="Save Cycles Render Snapshot",
+            fileFilter=(
+                "OpenEXR 32-bit Linear (*.exr);;"
+                "PNG 8-bit sRGB (*.png);;"
+                "JPEG 8-bit sRGB (*.jpg);;"
+                "TIFF 8-bit sRGB (*.tif);;"
+                "Radiance HDR (*.hdr)"
+            ),
+            okCaption="Save Snapshot",
+        )
+        if not picked:
+            return None
+        file_path = picked[0]
+
+    file_path = os.path.normpath(file_path)
+    if not os.path.splitext(file_path)[1]:
+        file_path += ".exr"
+
+    # Trigger snapshot write in hdCycles (without resetting samples)
+    ok = set_render_setting("cycles:snapshot_path", file_path, refresh=False)
+    # Clear attribute afterwards so saving again to the same path always re-triggers
+    set_render_setting("cycles:snapshot_path", "", refresh=False)
+
+    if ok and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
+        size_mb = os.path.getsize(file_path) / (1024.0 * 1024.0)
+        base = os.path.basename(file_path)
+        cmds.inViewMessage(
+            amg=f"Saved Cycles Snapshot: <hl>{base}</hl> ({size_mb:.2f} MB)",
+            pos="topCenter",
+            fade=True,
+        )
+        print(f"[hdCycles] Saved snapshot: {file_path} ({size_mb:.2f} MB)")
+        return file_path
+
+    cmds.warning(
+        "[hdCycles] Snapshot did not write. Make sure '(Technology Preview) Hydra Cycles' "
+        "is active in a viewport and has rendered at least 1 sample."
+    )
+    return None
+
+
+def get_stats_file_path():
+    """Return path to the live stats JSON written by hdCycles."""
+    return os.path.join(tempfile.gettempdir(), "hdcycles_stats.json")
+
+
+def read_render_stats():
+    """Read live render statistics written by hdCycles (%TEMP%/hdcycles_stats.json)."""
+    path = get_stats_file_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 def open_native_hydra_options():
     """Open Maya's built-in mayaHydra Cycles options dialog."""
     ensure_render_globals()
@@ -412,6 +553,11 @@ def show_sky_ui(prim_path="/CyclesPhysicalSky"):
 def show_render_settings_ui():
     import cycles_maya_ui
     return cycles_maya_ui.show_render_settings_ui()
+
+
+def show_monitor_ui():
+    import cycles_maya_ui
+    return cycles_maya_ui.show_monitor_ui()
 
 
 def install_menu():
