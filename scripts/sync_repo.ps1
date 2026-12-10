@@ -13,9 +13,14 @@ $root = Split-Path -Parent $PSScriptRoot
 
 if ($ToInstall) {
     $dst = Join-Path $root "install_maya2027\scripts"
+    $dstIcons = Join-Path $root "install_maya2027\icons"
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
     Copy-Item -Force (Join-Path $root "maya\scripts\*.py") $dst
-    Write-Host "Synced maya/scripts/*.py -> install_maya2027/scripts/"
+    if (Test-Path (Join-Path $root "maya\icons\*.png")) {
+        Copy-Item -Force (Join-Path $root "maya\icons\*.png") $dstIcons
+    }
+    Write-Host "Synced maya/scripts/*.py and maya/icons/*.png -> install_maya2027/"
     exit 0
 }
 
@@ -32,10 +37,14 @@ if ($LASTEXITCODE -ne 0) {
 New-Item -ItemType Directory -Force -Path (Join-Path $root "cmake") | Out-Null
 Copy-Item -Force (Join-Path $root "cycles\src\cmake\Modules\FindUSDMaya.cmake") (Join-Path $root "cmake\FindUSDMaya.cmake")
 
-# 3. Sync Maya scripts & Hydra plugin manifests
+# 3. Sync Maya scripts, icons & Hydra plugin manifests
 New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\scripts") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\icons") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\hydra\hdCycles\resources") | Out-Null
 Copy-Item -Force (Join-Path $root "install_maya2027\scripts\*.py") (Join-Path $root "maya\scripts\")
+if (Test-Path (Join-Path $root "install_maya2027\icons\*.png")) {
+    Copy-Item -Force (Join-Path $root "install_maya2027\icons\*.png") (Join-Path $root "maya\icons\")
+}
 Copy-Item -Force (Join-Path $root "install_maya2027\hydra\plugInfo.json") (Join-Path $root "maya\hydra\plugInfo.json")
 Copy-Item -Force (Join-Path $root "install_maya2027\hydra\hdCycles\resources\plugInfo.json") (Join-Path $root "maya\hydra\hdCycles\resources\plugInfo.json")
 

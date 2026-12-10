@@ -2777,53 +2777,65 @@ index 7e00ba9b1..7630643d8 100644
  
  HDCYCLES_NAMESPACE_CLOSE_SCOPE
 diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
-index f0b40d35f..1156e26ca 100644
+index f0b40d35f..d69bb71ca 100644
 --- a/src/hydra/output_driver.cpp
 +++ b/src/hydra/output_driver.cpp
-@@ -18,8 +18,9 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
+@@ -18,63 +18,93 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
  {
    update_render_tile(tile);
  
 -  // Update convergence state of all render buffers
 -  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+-    if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+-      renderBuffer->SetConverged(true);
 +  // Update convergence state of all render buffers under AOV mutex to avoid racing with Finalize.
-+  const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
-+  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
-     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
-       renderBuffer->SetConverged(true);
++  {
++    const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
++    for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
++      if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
++        renderBuffer->SetConverged(true);
++      }
      }
-@@ -30,9 +31,12 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+   }
++  _renderParam->SetConvergedState(true);
++  _renderParam->WriteStatsSnapshot(true, true);
+ }
+ 
+ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
  {
    std::vector<float> pixels;
  
 -  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
-+  const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
-+  const HdRenderPassAovBinding &displayBinding = _renderParam->GetDisplayAovBindingUnsafe();
-+
-+  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
-     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+-    if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
 -      if (aovBinding == _renderParam->GetDisplayAovBinding() && renderBuffer->IsResourceUsed()) {
-+      if (aovBinding == displayBinding && renderBuffer->IsResourceUsed()) {
-         continue;  // Display AOV binding is already updated by Cycles display driver
-       }
+-        continue;  // Display AOV binding is already updated by Cycles display driver
+-      }
++  const std::string displayBufferName = _renderParam->GetDisplayPassBufferName();
  
-@@ -48,8 +52,10 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
-           (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
-       {
-         float *const data = static_cast<float *>(renderBuffer->Map());
+-      const HdFormat format = renderBuffer->GetFormat();
+-      if (format == HdFormatInvalid) {
+-        continue;  // Skip invalid AOV bindings
+-      }
++  {
++    const thread_scoped_lock aovLock(_renderParam->GetAovMutex());
++    const HdRenderPassAovBinding &displayBinding = _renderParam->GetDisplayAovBindingUnsafe();
+ 
+-      const size_t channels = HdGetComponentCount(format);
+-      // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+-      if (tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
+-          tile.size.y == renderBuffer->GetHeight() &&
+-          (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
+-      {
+-        float *const data = static_cast<float *>(renderBuffer->Map());
 -        TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
 -        renderBuffer->Unmap();
-+        if (data) {
-+          TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
-+          renderBuffer->Unmap();
-+        }
-       }
-       else {
-         pixels.resize(channels * tile.size.x * tile.size.y);
-@@ -57,13 +63,14 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
-           const bool isId = aovBinding.aovName == HdAovTokens->primId ||
-                             aovBinding.aovName == HdAovTokens->elementId ||
-                             aovBinding.aovName == HdAovTokens->instanceId;
+-      }
+-      else {
+-        pixels.resize(channels * tile.size.x * tile.size.y);
+-        if (tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, pixels.data())) {
+-          const bool isId = aovBinding.aovName == HdAovTokens->primId ||
+-                            aovBinding.aovName == HdAovTokens->elementId ||
+-                            aovBinding.aovName == HdAovTokens->instanceId;
 -          renderBuffer->Map();
 -          renderBuffer->WritePixels(pixels.data(),
 -                                    GfVec2i(tile.offset.x, tile.offset.y),
@@ -2831,19 +2843,78 @@ index f0b40d35f..1156e26ca 100644
 -                                    channels,
 -                                    isId);
 -          renderBuffer->Unmap();
-+          if (renderBuffer->Map()) {
-+            renderBuffer->WritePixels(pixels.data(),
-+                                      GfVec2i(tile.offset.x, tile.offset.y),
-+                                      GfVec2i(tile.size.x, tile.size.y),
-+                                      channels,
-+                                      isId);
++    for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsUnsafe()) {
++      if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
++        if (aovBinding == displayBinding && renderBuffer->IsResourceUsed()) {
++          continue;  // Display AOV binding is already updated by Cycles display driver
++        }
++
++        const HdFormat format = renderBuffer->GetFormat();
++        if (format == HdFormatInvalid) {
++          continue;  // Skip invalid AOV bindings
++        }
++
++        const std::string passName = (aovBinding.aovName == HdAovTokens->color &&
++                                      !displayBufferName.empty()) ?
++                                         displayBufferName :
++                                         aovBinding.aovName.GetString();
++
++        const size_t channels = HdGetComponentCount(format);
++        // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
++        if (tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
++            tile.size.y == renderBuffer->GetHeight() &&
++            (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
++        {
++          float *const data = static_cast<float *>(renderBuffer->Map());
++          if (data) {
++            if (!tile.get_pass_pixels(passName, channels, data) &&
++                passName != aovBinding.aovName.GetString())
++            {
++              TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
++            }
 +            renderBuffer->Unmap();
 +          }
          }
          else {
-           // Do not warn on missing elementId, which is a standard AOV but is not implemented
+-          // Do not warn on missing elementId, which is a standard AOV but is not implemented
+-          if (aovBinding.aovName != HdAovTokens->elementId) {
+-            TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
++          pixels.resize(channels * tile.size.x * tile.size.y);
++          bool gotPixels = tile.get_pass_pixels(passName, channels, pixels.data());
++          if (!gotPixels && passName != aovBinding.aovName.GetString()) {
++            gotPixels = tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, pixels.data());
++          }
++          if (gotPixels) {
++            const bool isId = aovBinding.aovName == HdAovTokens->primId ||
++                              aovBinding.aovName == HdAovTokens->elementId ||
++                              aovBinding.aovName == HdAovTokens->instanceId;
++            if (renderBuffer->Map()) {
++              renderBuffer->WritePixels(pixels.data(),
++                                        GfVec2i(tile.offset.x, tile.offset.y),
++                                        GfVec2i(tile.size.x, tile.size.y),
++                                        channels,
++                                        isId);
++              renderBuffer->Unmap();
++            }
++          }
++          else {
++            // Do not warn on missing elementId, which is a standard AOV but is not implemented
++            if (aovBinding.aovName != HdAovTokens->elementId) {
++              TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
++            }
+           }
+         }
+       }
+     }
+   }
+ 
++  _renderParam->WriteStatsSnapshot(false, true);
++
+   return true;
+ }
+ 
 diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
-index 1eb7dd853..985a3ab95 100644
+index 1eb7dd853..823518631 100644
 --- a/src/hydra/render_delegate.cpp
 +++ b/src/hydra/render_delegate.cpp
 @@ -19,9 +19,12 @@
@@ -2867,7 +2938,80 @@ index 1eb7dd853..985a3ab95 100644
      (openvdbAsset)
  );
  // clang-format on
-@@ -123,7 +127,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+@@ -92,16 +96,42 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+   }
+ 
+   // Move to all uppercase for Device::type_from_string
+-  std::transform(deviceType.begin(), deviceType.end(), deviceType.begin(), ::toupper);
++  std::transform(deviceType.begin(), deviceType.end(), deviceType.begin(), [](unsigned char c) {
++    return static_cast<char>(std::toupper(c));
++  });
++
++  // Support single devices ("OPTIX", "CUDA", "CPU") and hybrid combinations ("OPTIX+CPU", "CUDA+CPU")
++  vector<DeviceType> requestedTypes;
++  size_t pos = 0;
++  while (pos < deviceType.size()) {
++    const size_t sep = deviceType.find_first_of("+,; ", pos);
++    const std::string token = (sep == std::string::npos) ? deviceType.substr(pos) :
++                                                           deviceType.substr(pos, sep - pos);
++    pos = (sep == std::string::npos) ? deviceType.size() : (sep + 1);
++    if (token.empty()) {
++      continue;
++    }
++    const DeviceType dt = Device::type_from_string(token.c_str());
++    if (dt != DEVICE_NONE &&
++        std::find(requestedTypes.begin(), requestedTypes.end(), dt) == requestedTypes.end())
++    {
++      requestedTypes.push_back(dt);
++    }
++  }
+ 
+   vector<DeviceInfo> devices;
+-  for (const DeviceInfo &info :
+-       Device::available_devices(DEVICE_MASK(Device::type_from_string(deviceType.c_str()))))
+-  {
+-    if (info.meets_driver_requirement) {
+-      devices.push_back(info);
++  vector<DeviceInfo> gpuDevices;
++  for (const DeviceType dt : requestedTypes) {
++    for (const DeviceInfo &info : Device::available_devices(DEVICE_MASK(dt))) {
++      if (info.meets_driver_requirement) {
++        devices.push_back(info);
++        if (info.type != DEVICE_CPU) {
++          gpuDevices.push_back(info);
++        }
++      }
+     }
+   }
++
+   if (devices.empty()) {
+     devices = Device::available_devices(DEVICE_MASK_CPU);
+     if (!devices.empty()) {
+@@ -109,11 +139,20 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+     }
+   }
+   else {
+-    params.device = Device::get_multi_device(devices, params.threads, params.background);
++    /* When the user explicitly requests hybrid GPU+CPU (e.g. OPTIX+CPU), allow CPU subdevice
++     * threads (leaving 1 thread per GPU) even in interactive viewport sessions. */
++    const bool hasHybridCpu = !gpuDevices.empty() && devices.size() > gpuDevices.size();
++    params.device = Device::get_multi_device(
++        devices, params.threads, params.background || hasHybridCpu);
+   }
+ 
+-  /* Set same device for denoising for now. */
+-  params.denoise_device = params.device;
++  /* Prefer GPU device for denoising when using hybrid GPU+CPU rendering. */
++  if (!gpuDevices.empty()) {
++    params.denoise_device = Device::get_multi_device(gpuDevices, params.threads, params.background);
++  }
++  else {
++    params.denoise_device = params.device;
++  }
+ 
+   return params;
+ }
+@@ -123,7 +162,7 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
  HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                     Session *session_,
                                     const bool keep_nodes)
@@ -2876,7 +3020,7 @@ index 1eb7dd853..985a3ab95 100644
  {
    _renderParam = session_ ? std::make_unique<HdCyclesSession>(session_, keep_nodes) :
                              std::make_unique<HdCyclesSession>(GetSessionParams(settingsMap));
-@@ -140,7 +144,14 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
+@@ -140,7 +179,14 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
    }
  }
  
@@ -2892,7 +3036,7 @@ index 1eb7dd853..985a3ab95 100644
  
  void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
  {
-@@ -183,7 +194,7 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
+@@ -183,7 +229,7 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
  
  HdResourceRegistrySharedPtr HdCyclesDelegate::GetResourceRegistry() const
  {
@@ -2901,7 +3045,22 @@ index 1eb7dd853..985a3ab95 100644
  }
  
  bool HdCyclesDelegate::IsPauseSupported() const
-@@ -316,7 +327,7 @@ TfToken HdCyclesDelegate::GetMaterialBindingPurpose() const
+@@ -194,12 +240,14 @@ bool HdCyclesDelegate::IsPauseSupported() const
+ bool HdCyclesDelegate::Pause()
+ {
+   _renderParam->session->set_pause(true);
++  _renderParam->WriteStatsSnapshot(true, true);
+   return true;
+ }
+ 
+ bool HdCyclesDelegate::Resume()
+ {
+   _renderParam->session->set_pause(false);
++  _renderParam->WriteStatsSnapshot(true, true);
+   return true;
+ }
+ 
+@@ -316,7 +364,7 @@ TfToken HdCyclesDelegate::GetMaterialBindingPurpose() const
  
  TfTokenVector HdCyclesDelegate::GetMaterialRenderContexts() const
  {
@@ -2910,11 +3069,102 @@ index 1eb7dd853..985a3ab95 100644
  }
  
  VtDictionary HdCyclesDelegate::GetRenderStats() const
+@@ -392,6 +440,21 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+       HdCyclesRenderSettingsTokens->sampleOffset,
+       VtValue(0),
+   });
++  descriptors.push_back({
++      "Display Pass",
++      HdCyclesRenderSettingsTokens->displayPass,
++      VtValue(std::string("combined")),
++  });
++  descriptors.push_back({
++      "Paused",
++      HdCyclesRenderSettingsTokens->paused,
++      VtValue(false),
++  });
++  descriptors.push_back({
++      "Snapshot Path",
++      HdCyclesRenderSettingsTokens->snapshotPath,
++      VtValue(std::string()),
++  });
+ 
+   for (const SocketType &socket : scene->integrator->type->inputs) {
+     descriptors.push_back({socket.ui_name.string(),
+@@ -432,6 +495,40 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
+     ++_settingsVersion;
+   }
++  else if (key == HdCyclesRenderSettingsTokens->displayPass) {
++    std::string passStr;
++    if (value.IsHolding<TfToken>()) {
++      passStr = value.UncheckedGet<TfToken>().GetString();
++    }
++    else {
++      passStr = VtValue::Cast<std::string>(value).GetWithDefault(std::string("combined"));
++    }
++    if (_renderParam->SetDisplayPass(TfToken(passStr))) {
++      ++_settingsVersion;
++      _renderParam->WriteStatsSnapshot(true, true);
++    }
++  }
++  else if (key == HdCyclesRenderSettingsTokens->paused) {
++    const bool pauseVal = VtValue::Cast<bool>(value).GetWithDefault(false);
++    if (pauseVal) {
++      Pause();
++    }
++    else {
++      Resume();
++    }
++  }
++  else if (key == HdCyclesRenderSettingsTokens->snapshotPath) {
++    std::string outPath;
++    if (value.IsHolding<TfToken>()) {
++      outPath = value.UncheckedGet<TfToken>().GetString();
++    }
++    else {
++      outPath = VtValue::Cast<std::string>(value).GetWithDefault(std::string());
++    }
++    if (!outPath.empty()) {
++      _renderParam->SaveSnapshot(outPath);
++    }
++  }
+   else {
+     const std::string &keyString = key.GetString();
+     if (keyString.rfind("cycles:integrator:", 0) == 0) {
+@@ -470,6 +567,15 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+   if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
+     return VtValue((session->params.use_sample_subset) ? session->params.sample_subset_offset : 0);
+   }
++  if (key == HdCyclesRenderSettingsTokens->displayPass) {
++    return VtValue(_renderParam->GetDisplayPass().GetString());
++  }
++  if (key == HdCyclesRenderSettingsTokens->paused) {
++    return VtValue(session->is_paused());
++  }
++  if (key == HdCyclesRenderSettingsTokens->snapshotPath) {
++    return VtValue(std::string());
++  }
+ 
+   const std::string &keyString = key.GetString();
+   if (keyString.rfind("cycles:integrator:", 0) == 0) {
 diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
-index 8898fcbb3..769271026 100644
+index 8898fcbb3..5671966da 100644
 --- a/src/hydra/render_delegate.h
 +++ b/src/hydra/render_delegate.h
-@@ -96,6 +96,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
+@@ -22,7 +22,10 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+     ((threads, "cycles:threads")) \
+     ((timeLimit, "cycles:time_limit")) \
+     ((samples, "cycles:samples")) \
+-    ((sampleOffset, "cycles:sample_offset"))
++    ((sampleOffset, "cycles:sample_offset")) \
++    ((displayPass, "cycles:display_pass")) \
++    ((paused, "cycles:paused")) \
++    ((snapshotPath, "cycles:snapshot_path"))
+ // clang-format on
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+@@ -96,6 +99,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   private:
    PXR_NS::Hgi *_hgi = nullptr;
    std::unique_ptr<HdCyclesSession> _renderParam;
@@ -2923,12 +3173,32 @@ index 8898fcbb3..769271026 100644
  
  HDCYCLES_NAMESPACE_CLOSE_SCOPE
 diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
-index 7cdfc0b72..815aaf143 100644
+index 7cdfc0b72..2365f9a0c 100644
 --- a/src/hydra/render_pass.cpp
 +++ b/src/hydra/render_pass.cpp
-@@ -49,6 +49,12 @@ HdCyclesRenderPass::~HdCyclesRenderPass()
+@@ -35,6 +35,17 @@ HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
+ 
+   session->set_output_driver(make_unique<HdCyclesOutputDriver>(renderParam));
+ 
++  session->progress.set_update_callback([renderParam]() {
++    if (!renderParam || !renderParam->session) {
++      return;
++    }
++    std::string status;
++    std::string substatus;
++    renderParam->session->progress.get_status(status, substatus);
++    const bool isTerminal = (status == "Rendering Done" || status == "Rendering Paused");
++    renderParam->WriteStatsSnapshot(isTerminal, true);
++  });
++
+   const auto *const renderDelegate = static_cast<const HdCyclesDelegate *>(
+       GetRenderIndex()->GetRenderDelegate());
+   if (renderDelegate->IsDisplaySupported()) {
+@@ -48,7 +59,15 @@ HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
+ HdCyclesRenderPass::~HdCyclesRenderPass()
  {
    Session *const session = _renderParam->session;
++  session->progress.set_update_callback(nullptr);
    session->cancel(true);
 +
 +  /* Detach and destroy drivers on the main UI/OpenGL thread while Hgi and the Win32
@@ -2936,10 +3206,27 @@ index 7cdfc0b72..815aaf143 100644
 +   * background session thread inside Session::~Session(). */
 +  session->set_output_driver(nullptr);
 +  session->set_display_driver(nullptr);
++  _renderParam->WriteStatsSnapshot(true, false);
  }
  
  bool HdCyclesRenderPass::IsConverged() const
-@@ -122,7 +128,10 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+@@ -90,6 +109,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+     // Update requested AOV bindings
+     const HdRenderPassAovBindingVector &aovBindings = renderPassState->GetAovBindings();
+     if (_renderParam->GetAovBindings() != aovBindings ||
++        _renderParam->IsDisplayPassDirty() ||
+         // Need to resync passes when denoising is enabled or disabled to update the pass mode
+         (settingsVersion != _lastSettingsVersion && scene->integrator->use_denoise_is_modified()))
+     {
+@@ -118,11 +138,18 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+ 
+     scene->camera->set_full_width(framing.dataWindow.GetWidth());
+     scene->camera->set_full_height(framing.dataWindow.GetHeight());
++    _renderParam->SetRenderStatsCache(
++        framing.dataWindow.GetWidth(),
++        framing.dataWindow.GetHeight(),
++        scene->integrator->get_use_denoise());
+ 
      if (const auto *const camera = static_cast<const HdCyclesCamera *>(
              renderPassState->GetCamera()))
      {
@@ -2951,23 +3238,210 @@ index 7cdfc0b72..815aaf143 100644
      }
      else {
        HdCyclesCamera::ApplyCameraSettings(_renderParam,
+@@ -138,6 +165,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+ 
+       // Reset convergence state of all render buffers
+       ResetConverged();
++      _renderParam->SetConvergedState(false);
+ 
+       BufferParams buffer_params;
+       buffer_params.full_x = static_cast<int>(framing.displayWindow.GetMin()[0]);
+@@ -163,6 +191,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+   }
+ 
+   session->draw();
++  _renderParam->WriteStatsSnapshot(false, true);
+ }
+ 
+ void HdCyclesRenderPass::_MarkCollectionDirty() {}
 diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
-index 9c5c5587f..d1c1b3eb5 100644
+index 9c5c5587f..626b464ba 100644
 --- a/src/hydra/session.cpp
 +++ b/src/hydra/session.cpp
-@@ -188,7 +188,10 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/session.h"
++#include "scene/film.h"
+ #include "scene/object.h"
+ #include "scene/shader.h"
+ // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
+@@ -13,6 +14,16 @@
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+ #include "session/session.h"
++#include "util/image.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <sstream>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -26,6 +37,107 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
+     {HdAovTokens->instanceId, PASS_AOV_VALUE},
+ };
+ 
++const std::unordered_map<std::string, PassType> kDisplayPassMap = {
++    {"combined", PASS_COMBINED},
++    {"diffuse_color", PASS_DIFFUSE_COLOR},
++    {"diffuse_direct", PASS_DIFFUSE_DIRECT},
++    {"diffuse_indirect", PASS_DIFFUSE_INDIRECT},
++    {"glossy_color", PASS_GLOSSY_COLOR},
++    {"glossy_direct", PASS_GLOSSY_DIRECT},
++    {"glossy_indirect", PASS_GLOSSY_INDIRECT},
++    {"transmission_color", PASS_TRANSMISSION_COLOR},
++    {"transmission_direct", PASS_TRANSMISSION_DIRECT},
++    {"transmission_indirect", PASS_TRANSMISSION_INDIRECT},
++    {"emission", PASS_EMISSION},
++    {"background", PASS_BACKGROUND},
++    {"ao", PASS_AO},
++    {"normal", PASS_NORMAL},
++    {"depth", PASS_DEPTH},
++    {"mist", PASS_MIST},
++    {"position", PASS_POSITION},
++    {"uv", PASS_UV},
++    {"roughness", PASS_ROUGHNESS},
++    {"denoising_albedo", PASS_DENOISING_ALBEDO},
++    {"denoising_normal", PASS_DENOISING_NORMAL},
++    {"sample_count", PASS_SAMPLE_COUNT},
++};
++
++PassType ResolveDisplayPassType(const TfToken &passName)
++{
++  const auto it = kDisplayPassMap.find(passName.GetString());
++  return (it != kDisplayPassMap.end()) ? it->second : PASS_COMBINED;
++}
++
++inline uint8_t LinearToSRGB8(float v)
++{
++  if (!std::isfinite(v) || v <= 0.0f) {
++    return 0;
++  }
++  if (v >= 1.0f) {
++    return 255;
++  }
++  const float s = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
++  const int q = static_cast<int>(std::lround(s * 255.0f));
++  return static_cast<uint8_t>(std::max(0, std::min(255, q)));
++}
++
++inline uint8_t LinearAlpha8(float a)
++{
++  if (!std::isfinite(a) || a <= 0.0f) {
++    return 0;
++  }
++  if (a >= 1.0f) {
++    return 255;
++  }
++  const int q = static_cast<int>(std::lround(a * 255.0f));
++  return static_cast<uint8_t>(std::max(0, std::min(255, q)));
++}
++
++std::string EscapeJsonString(const std::string &in)
++{
++  std::string out;
++  out.reserve(in.size() + 8);
++  for (const char c : in) {
++    switch (c) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (static_cast<unsigned char>(c) >= 0x20) {
++          out.push_back(c);
++        }
++        break;
++    }
++  }
++  return out;
++}
++
++std::filesystem::path GetStatsFilePath()
++{
++  std::error_code ec;
++  std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
++  if (ec || dir.empty()) {
++    const char *envTmp = std::getenv("TEMP");
++    if (!envTmp || !*envTmp) {
++      envTmp = std::getenv("TMP");
++    }
++    dir = (envTmp && *envTmp) ? std::filesystem::path(envTmp) : std::filesystem::path(".");
++  }
++  return dir / "hdcycles_stats.json";
++}
++
+ }  // namespace
+ 
+ SceneLock::SceneLock(const HdRenderParam *renderParam)
+@@ -187,8 +299,19 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+   const vector<Pass *> &scene_passes = scene->passes;
    scene->delete_nodes(set<Pass *>(scene_passes.begin(), scene_passes.end()));
  
++  TfToken activeDisplayPass;
    // Update passes with requested AOV bindings
 -  _aovBindings = aovBindings;
 +  {
 +    const thread_scoped_lock lock(_aovMutex);
 +    _aovBindings = aovBindings;
++    activeDisplayPass = _displayPass;
++    _displayPassDirty = false;
 +  }
++
++  const PassType displayType = ResolveDisplayPassType(activeDisplayPass);
++  std::string displayBufferName = "color";
++  bool displayTypeAdded = false;
++
    for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
      const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
      if (cyclesAov == kAovToPass.end()) {
-@@ -209,10 +212,11 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -204,15 +327,40 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+     pass->set_type(type);
+     pass->set_mode(mode);
+     pass->set_name(ustring(aovBinding.aovName.GetString()));
++
++    if (type == displayType) {
++      displayTypeAdded = true;
++      displayBufferName = aovBinding.aovName.GetString();
++    }
++  }
++
++  if (!displayTypeAdded && displayType != PASS_NONE) {
++    const std::string passName = "cycles_display_" + activeDisplayPass.GetString();
++    Pass *pass = scene->create_node<Pass>();
++    pass->set_type(displayType);
++    pass->set_mode(PassMode::DENOISED);
++    pass->set_name(ustring(passName));
++    displayBufferName = passName;
++  }
++
++  {
++    const thread_scoped_lock lock(_aovMutex);
++    _displayPassBufferName = displayBufferName;
++  }
++
++  if (scene->film) {
++    scene->film->set_display_pass(displayType);
++    scene->film->tag_modified();
+   }
+ }
  
  void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
  {
@@ -2980,11 +3454,290 @@ index 9c5c5587f..d1c1b3eb5 100644
      }
    }
  
+@@ -221,4 +369,267 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
+   }
+ }
+ 
++TfToken HdCyclesSession::GetDisplayPass() const
++{
++  const thread_scoped_lock lock(_aovMutex);
++  return _displayPass;
++}
++
++bool HdCyclesSession::SetDisplayPass(const TfToken &passName)
++{
++  std::string normalized = passName.GetString();
++  std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++  if (normalized.empty() || kDisplayPassMap.find(normalized) == kDisplayPassMap.end()) {
++    normalized = "combined";
++  }
++
++  const TfToken nextToken(normalized);
++  const thread_scoped_lock lock(_aovMutex);
++  if (_displayPass == nextToken) {
++    return false;
++  }
++  _displayPass = nextToken;
++  _displayPassDirty = true;
++  return true;
++}
++
++bool HdCyclesSession::IsDisplayPassDirty() const
++{
++  const thread_scoped_lock lock(_aovMutex);
++  return _displayPassDirty;
++}
++
++std::string HdCyclesSession::GetDisplayPassBufferName() const
++{
++  const thread_scoped_lock lock(_aovMutex);
++  return _displayPassBufferName;
++}
++
++bool HdCyclesSession::SaveSnapshot(const std::string &filePath)
++{
++  if (filePath.empty() || !session) {
++    return false;
++  }
++
++  int width = 0;
++  int height = 0;
++  vector<float> rgba;
++  if (!session->read_display_pass_pixels(width, height, rgba) || width <= 0 || height <= 0) {
++    TF_WARN("[hdCycles] Cannot save snapshot '%s': no rendered pixels available yet.",
++            filePath.c_str());
++    return false;
++  }
++
++  std::filesystem::path outPath(filePath);
++  std::error_code ec;
++  if (outPath.has_parent_path()) {
++    std::filesystem::create_directories(outPath.parent_path(), ec);
++  }
++
++  std::string ext = outPath.extension().string();
++  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++
++  const bool isFloatFormat = (ext == ".exr" || ext == ".hdr");
++  const bool isJpeg = (ext == ".jpg" || ext == ".jpeg");
++  const int channels = isJpeg ? 3 : 4;
++
++  auto out = ImageOutput::create(filePath);
++  if (!out) {
++    TF_WARN("[hdCycles] OIIO could not create output for '%s': %s",
++            filePath.c_str(),
++            OIIO::geterror().c_str());
++    return false;
++  }
++
++  ImageSpec spec(width, height, channels, isFloatFormat ? OIIO::TypeDesc::FLOAT : OIIO::TypeDesc::UINT8);
++  spec.attribute("Software", "Cycles Hydra for Maya (hdCycles)");
++  spec.attribute("hdCycles:displayPass", GetDisplayPass().GetString());
++  if (ext == ".exr") {
++    spec.attribute("compression", "zip");
++  }
++
++  if (!out->open(filePath, spec)) {
++    TF_WARN("[hdCycles] Failed to open snapshot '%s': %s",
++            filePath.c_str(),
++            out->geterror().c_str());
++    return false;
++  }
++
++  bool ok = false;
++  if (isFloatFormat) {
++    // Flip vertically (Cycles buffers are bottom-up, image files are top-down)
++    std::vector<float> flipped(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
++    const size_t rowFloats = static_cast<size_t>(width) * 4;
++    for (int y = 0; y < height; ++y) {
++      const float *srcRow = rgba.data() + static_cast<size_t>(height - 1 - y) * rowFloats;
++      float *dstRow = flipped.data() + static_cast<size_t>(y) * rowFloats;
++      std::copy(srcRow, srcRow + rowFloats, dstRow);
++    }
++    ok = out->write_image(OIIO::TypeDesc::FLOAT, flipped.data());
++  }
++  else {
++    std::vector<uint8_t> pixels8(static_cast<size_t>(width) * static_cast<size_t>(height) *
++                                 static_cast<size_t>(channels));
++    for (int y = 0; y < height; ++y) {
++      const float *srcRow = rgba.data() + static_cast<size_t>(height - 1 - y) * width * 4;
++      uint8_t *dstRow = pixels8.data() + static_cast<size_t>(y) * width * channels;
++      for (int x = 0; x < width; ++x) {
++        dstRow[x * channels + 0] = LinearToSRGB8(srcRow[x * 4 + 0]);
++        dstRow[x * channels + 1] = LinearToSRGB8(srcRow[x * 4 + 1]);
++        dstRow[x * channels + 2] = LinearToSRGB8(srcRow[x * 4 + 2]);
++        if (channels == 4) {
++          dstRow[x * channels + 3] = LinearAlpha8(srcRow[x * 4 + 3]);
++        }
++      }
++    }
++    ok = out->write_image(OIIO::TypeDesc::UINT8, pixels8.data());
++  }
++
++  out->close();
++
++  if (!ok) {
++    TF_WARN("[hdCycles] Failed writing snapshot '%s': %s",
++            filePath.c_str(),
++            out->geterror().c_str());
++    return false;
++  }
++
++  return true;
++}
++
++void HdCyclesSession::SetRenderStatsCache(int width, int height, bool useDenoise)
++{
++  _cachedWidth.store(width, std::memory_order_relaxed);
++  _cachedHeight.store(height, std::memory_order_relaxed);
++  _cachedUseDenoise.store(useDenoise, std::memory_order_relaxed);
++}
++
++void HdCyclesSession::SetConvergedState(bool converged)
++{
++  _cachedConverged.store(converged, std::memory_order_relaxed);
++}
++
++void HdCyclesSession::WriteStatsSnapshot(bool force, bool active)
++{
++  if (!session) {
++    return;
++  }
++
++  const auto now = std::chrono::steady_clock::now();
++  {
++    const thread_scoped_lock lock(_statsMutex);
++    if (!force && _lastStatsWrite.time_since_epoch().count() != 0) {
++      const auto elapsedMs =
++          std::chrono::duration_cast<std::chrono::milliseconds>(now - _lastStatsWrite).count();
++      if (elapsedMs < 200) {
++        return;
++      }
++    }
++    _lastStatsWrite = now;
++  }
++
++  const Stats &stats = session->stats;
++  const Progress &progress = session->progress;
++
++  double totalTime = 0.0;
++  double renderTime = 0.0;
++  progress.get_time(totalTime, renderTime);
++  const double fractionDone = progress.get_progress();
++  const double remainingTime = session->get_estimated_remaining_time();
++
++  std::string status;
++  std::string substatus;
++  progress.get_status(status, substatus);
++
++  const int currentSample = progress.get_current_sample();
++  const int maxSamples = session->params.samples;
++  const bool paused = session->is_paused();
++  const bool converged = _cachedConverged.load(std::memory_order_relaxed) ||
++                         (status == "Rendering Done");
++  const double percentDone = converged ? 100.0 : std::max(0.0, std::min(100.0, fractionDone * 100.0));
++  const int width = _cachedWidth.load(std::memory_order_relaxed);
++  const int height = _cachedHeight.load(std::memory_order_relaxed);
++  const bool useDenoise = _cachedUseDenoise.load(std::memory_order_relaxed);
++  const std::string displayPass = GetDisplayPass().GetString();
++  std::string deviceType = Device::string_from_type(session->params.device.type);
++  std::string deviceDesc = session->params.device.description;
++  if (!session->params.device.multi_devices.empty()) {
++    std::string combinedTypes;
++    std::string combinedNames;
++    for (const DeviceInfo &sub : session->params.device.multi_devices) {
++      const std::string t = Device::string_from_type(sub.type);
++      if (combinedTypes.find(t) == std::string::npos) {
++        if (!combinedTypes.empty()) {
++          combinedTypes += "+";
++        }
++        combinedTypes += t;
++      }
++      if (!sub.description.empty()) {
++        if (!combinedNames.empty()) {
++          combinedNames += " + ";
++        }
++        combinedNames += sub.description;
++      }
++    }
++    if (!combinedTypes.empty()) {
++      deviceType = combinedTypes;
++    }
++    if (!combinedNames.empty()) {
++      deviceDesc = combinedNames;
++    }
++  }
++  const double memUsedMb = static_cast<double>(stats.mem_used) / (1024.0 * 1024.0);
++  const double memPeakMb = static_cast<double>(stats.mem_peak) / (1024.0 * 1024.0);
++  const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                           std::chrono::system_clock::now().time_since_epoch())
++                           .count();
++
++  std::ostringstream js;
++  js << std::fixed << std::setprecision(2);
++  js << "{\n"
++     << "  \"active\": " << (active ? "true" : "false") << ",\n"
++     << "  \"timestamp_ms\": " << epochMs << ",\n"
++     << "  \"device_type\": \"" << EscapeJsonString(deviceType) << "\",\n"
++     << "  \"device_name\": \"" << EscapeJsonString(deviceDesc) << "\",\n"
++     << "  \"samples\": " << currentSample << ",\n"
++     << "  \"max_samples\": " << maxSamples << ",\n"
++     << "  \"percent_done\": " << percentDone << ",\n"
++     << "  \"render_time\": " << renderTime << ",\n"
++     << "  \"total_time\": " << totalTime << ",\n"
++     << "  \"remaining_time\": " << remainingTime << ",\n"
++     << "  \"mem_used_mb\": " << memUsedMb << ",\n"
++     << "  \"mem_peak_mb\": " << memPeakMb << ",\n"
++     << "  \"status\": \"" << EscapeJsonString(status) << "\",\n"
++     << "  \"substatus\": \"" << EscapeJsonString(substatus) << "\",\n"
++     << "  \"display_pass\": \"" << EscapeJsonString(displayPass) << "\",\n"
++     << "  \"use_denoise\": " << (useDenoise ? "true" : "false") << ",\n"
++     << "  \"paused\": " << (paused ? "true" : "false") << ",\n"
++     << "  \"converged\": " << (converged ? "true" : "false") << ",\n"
++     << "  \"width\": " << width << ",\n"
++     << "  \"height\": " << height << "\n"
++     << "}\n";
++
++  const std::filesystem::path targetPath = GetStatsFilePath();
++  std::filesystem::path tmpPath = targetPath;
++  tmpPath += ".tmp";
++
++  const std::string payload = js.str();
++  {
++    const thread_scoped_lock lock(_statsMutex);
++    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
++    if (!ofs) {
++      return;
++    }
++    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
++    ofs.close();
++
++    std::error_code ec;
++    std::filesystem::rename(tmpPath, targetPath, ec);
++  }
++}
++
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
 diff --git a/src/hydra/session.h b/src/hydra/session.h
-index c3590299f..8cdd3a976 100644
+index c3590299f..49ccf5736 100644
 --- a/src/hydra/session.h
 +++ b/src/hydra/session.h
-@@ -57,19 +57,37 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+@@ -9,6 +9,10 @@
+ #include "util/set.h"
+ #include "util/thread.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <string>
++
+ #include <pxr/imaging/hd/renderDelegate.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -57,23 +61,57 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
  
    PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
    {
@@ -3000,21 +3753,21 @@ index c3590299f..8cdd3a976 100644
  
 -  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindings() const
 +  PXR_NS::HdRenderPassAovBindingVector GetAovBindings() const
-   {
++  {
 +    const CCL_NS::thread_scoped_lock lock(_aovMutex);
-     return _aovBindings;
-   }
- 
++    return _aovBindings;
++  }
++
 +  CCL_NS::thread_mutex &GetAovMutex() const
 +  {
 +    return _aovMutex;
 +  }
 +
 +  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindingsUnsafe() const
-+  {
-+    return _aovBindings;
-+  }
-+
+   {
+     return _aovBindings;
+   }
+ 
 +  const PXR_NS::HdRenderPassAovBinding &GetDisplayAovBindingUnsafe() const
 +  {
 +    return _displayAovBinding;
@@ -3023,11 +3776,173 @@ index c3590299f..8cdd3a976 100644
    void SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
  
    void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
-@@ -81,6 +99,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+ 
++  /* Live viewport AOV display pass selection (e.g. "combined", "diffuse_color", "normal", etc.). */
++  PXR_NS::TfToken GetDisplayPass() const;
++  bool SetDisplayPass(const PXR_NS::TfToken &passName);
++  bool IsDisplayPassDirty() const;
++  std::string GetDisplayPassBufferName() const;
++
++  /* Direct snapshot export of current rendered display pass (.exr/.hdr float32 or .png/.jpg sRGB). */
++  bool SaveSnapshot(const std::string &filePath);
++
++  /* Cached viewport state updated from RenderPass/OutputDriver for lock-free stats export. */
++  void SetRenderStatsCache(int width, int height, bool useDenoise);
++  void SetConvergedState(bool converged);
++
++  /* Write throttled atomic JSON stats to %TEMP%/hdcycles_stats.json for Maya Live Monitor UI. */
++  void WriteStatsSnapshot(bool force = false, bool active = true);
++
+   CCL_NS::Session *session;
+   bool keep_nodes;
+ 
+@@ -81,8 +119,18 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    const bool _ownCyclesSession;
    double _stageMetersPerUnit = 0.01;
    PXR_NS::TfToken _stageUpAxis = PXR_NS::TfToken("Y");
 +  mutable CCL_NS::thread_mutex _aovMutex;
    PXR_NS::HdRenderPassAovBindingVector _aovBindings;
    PXR_NS::HdRenderPassAovBinding _displayAovBinding;
++  PXR_NS::TfToken _displayPass = PXR_NS::TfToken("combined");
++  std::string _displayPassBufferName = "color";
++  bool _displayPassDirty = false;
++  std::atomic<int> _cachedWidth{0};
++  std::atomic<int> _cachedHeight{0};
++  std::atomic<bool> _cachedUseDenoise{false};
++  std::atomic<bool> _cachedConverged{false};
++  mutable CCL_NS::thread_mutex _statsMutex;
++  std::chrono::steady_clock::time_point _lastStatsWrite{};
    CCL_NS::set<CCL_NS::Object *> _deletedObjects;
+   CCL_NS::set<CCL_NS::Geometry *> _deletedGeometry;
+   CCL_NS::set<CCL_NS::Shader *> _deletedShaders;
+diff --git a/src/session/session.cpp b/src/session/session.cpp
+index 26b4501d8..480137e6d 100644
+--- a/src/session/session.cpp
++++ b/src/session/session.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "device/cpu/device.h"
+ #include "device/device.h"
++#include "integrator/pass_accessor_cpu.h"
+ #include "integrator/path_trace.h"
+ #include "scene/background.h"
+ #include "scene/camera.h"
+@@ -655,6 +656,84 @@ void Session::set_pause(bool pause)
+   }
+ }
+ 
++bool Session::is_paused() const
++{
++  return pause_.load(std::memory_order_relaxed);
++}
++
++bool Session::read_display_pass_pixels(int &width, int &height, vector<float> &rgba)
++{
++  width = 0;
++  height = 0;
++  rgba.clear();
++
++  if (!scene || !path_trace_) {
++    return false;
++  }
++
++  /* Lock in the same order as run_update_for_next_iteration (scene -> buffers) to avoid deadlocks. */
++  const thread_scoped_lock scene_lock(scene->mutex);
++  const thread_scoped_lock buffers_lock(buffers_mutex_);
++
++  const int num_samples = path_trace_->get_num_render_tile_samples();
++  if (num_samples <= 0) {
++    return false;
++  }
++
++  const int2 tile_size = path_trace_->get_render_tile_size();
++  if (tile_size.x <= 0 || tile_size.y <= 0) {
++    return false;
++  }
++
++  const BufferParams &bp = path_trace_->get_render_tile_params();
++  const PassType display_type = scene->film ? scene->film->get_display_pass() : PASS_COMBINED;
++
++  const BufferPass *pass = nullptr;
++  if (path_trace_->has_denoised_result()) {
++    pass = bp.find_pass(display_type, PassMode::DENOISED);
++  }
++  if (!pass) {
++    pass = bp.find_pass(display_type, PassMode::NOISY);
++  }
++  if (!pass && display_type != PASS_COMBINED) {
++    if (path_trace_->has_denoised_result()) {
++      pass = bp.find_pass(PASS_COMBINED, PassMode::DENOISED);
++    }
++    if (!pass) {
++      pass = bp.find_pass(PASS_COMBINED, PassMode::NOISY);
++    }
++  }
++  if (!pass) {
++    return false;
++  }
++
++  pass = bp.get_actual_display_pass(pass);
++  if (!pass) {
++    return false;
++  }
++
++  path_trace_->copy_render_tile_from_device();
++
++  rgba.resize(static_cast<size_t>(tile_size.x) * static_cast<size_t>(tile_size.y) * 4, 0.0f);
++
++  PassAccessor::PassAccessInfo pass_access_info(*pass);
++  pass_access_info.use_approximate_shadow_catcher = bp.use_approximate_shadow_catcher;
++  pass_access_info.use_approximate_shadow_catcher_background =
++      bp.use_approximate_shadow_catcher && !bp.use_transparent_background;
++
++  const PassAccessorCPU pass_accessor(pass_access_info, bp.exposure, num_samples);
++  const PassAccessor::Destination destination(rgba.data(), 4);
++
++  if (!path_trace_->get_render_tile_pixels(pass_accessor, destination)) {
++    rgba.clear();
++    return false;
++  }
++
++  width = tile_size.x;
++  height = tile_size.y;
++  return true;
++}
++
+ void Session::set_navigating(bool navigating)
+ {
+   eviction_manager_.set_navigating(navigating);
+diff --git a/src/session/session.h b/src/session/session.h
+index f86f12646..06c8f83b0 100644
+--- a/src/session/session.h
++++ b/src/session/session.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <functional>
+ 
+ #include "device/device.h"
+@@ -141,8 +142,12 @@ class Session {
+   void reset(const SessionParams &session_params, const BufferParams &buffer_params);
+ 
+   void set_pause(bool pause);
++  bool is_paused() const;
+   void set_navigating(bool navigating);
+ 
++  /* Read current display pass pixels (RGBA float32, bottom-up) safely from the active tile. */
++  bool read_display_pass_pixels(int &width, int &height, vector<float> &rgba);
++
+   void set_samples(const int samples);
+   void set_time_limit(const double time_limit);
+ 
+@@ -232,7 +237,7 @@ class Session {
+     SESSION_THREAD_END,
+   } session_thread_state_ = SESSION_THREAD_WAIT;
+ 
+-  bool pause_ = false;
++  std::atomic<bool> pause_{false};
+   bool new_work_added_ = false;
+ 
+   thread_condition_variable pause_cond_;
