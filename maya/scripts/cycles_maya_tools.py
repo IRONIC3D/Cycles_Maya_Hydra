@@ -658,16 +658,27 @@ def read_render_stats():
 
 
 def open_native_hydra_options():
-    """Open Maya's built-in mayaHydra Cycles options dialog."""
+    """Open Maya's built-in Hydra Cycles option box (or defaultRenderGlobals in Attribute Editor)."""
     ensure_render_globals()
-    try:
-        mel.eval(f'{HYDRA_OVERRIDE_NAME}OptionsWindow();')
-    except Exception:
+    candidates = [
+        f"{HYDRA_OVERRIDE_NAME}OptionBox",
+        f"{HYDRA_OVERRIDE_NAME}OptionsWindow",
+    ]
+    for proc in candidates:
         try:
-            mel.eval(f'mayaHydra -createRenderGlobals -r "{HYDRA_RENDERER_ID}" -userDefaults;')
-            cmds.warning("[hdCycles] Activate '(Technology Preview) Hydra Cycles' in a viewport first to open native Hydra options.")
-        except Exception as exc:
-            cmds.warning(f"[hdCycles] {exc}")
+            kind = mel.eval(f'whatIs "{proc}";')
+            if kind and kind != "Unknown":
+                mel.eval(f"{proc}();")
+                return True
+        except Exception:
+            pass
+    # Fallback: open defaultRenderGlobals in Attribute Editor where mayaHydra stores Cycles attrs
+    try:
+        mel.eval('showEditor "defaultRenderGlobals";')
+        return True
+    except Exception as exc:
+        cmds.warning(f"[hdCycles] Could not open native Hydra options: {exc}")
+        return False
 
 
 # --- Convenience UI entry points (delegated to cycles_maya_ui) ---

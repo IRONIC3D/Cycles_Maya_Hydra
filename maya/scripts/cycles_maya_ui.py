@@ -1109,9 +1109,9 @@ def install_menu():
         command=lambda *_: tools.activate_viewport2(),
     )
 
-    cmds.menuItem(divider=True, dividerLabel="Controls & Output")
+    cmds.menuItem(divider=True, dividerLabel="Controls && Output")
     cmds.menuItem(
-        label="Live Render Monitor & AOV Bar...",
+        label="Live Render Monitor && AOV Bar...",
         annotation="Open floating Cycles progress bar, stats HUD, AOV switcher, and snapshot controls",
         command=lambda *_: show_monitor_ui(),
     )
@@ -1121,7 +1121,7 @@ def install_menu():
         command=lambda *_: show_render_settings_ui(),
     )
     cmds.menuItem(
-        label="Physical Sky & Sun Controls...",
+        label="Physical Sky && Sun Controls...",
         annotation="Open Cycles Physical Sky, Atmosphere, and Compute Device panel",
         command=lambda *_: show_sky_ui(),
     )
