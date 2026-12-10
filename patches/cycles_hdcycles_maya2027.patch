@@ -2914,7 +2914,7 @@ index f0b40d35f..d69bb71ca 100644
  }
  
 diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
-index 1eb7dd853..823518631 100644
+index 1eb7dd853..36d7aefbd 100644
 --- a/src/hydra/render_delegate.cpp
 +++ b/src/hydra/render_delegate.cpp
 @@ -19,9 +19,12 @@
@@ -3069,7 +3069,7 @@ index 1eb7dd853..823518631 100644
  }
  
  VtDictionary HdCyclesDelegate::GetRenderStats() const
-@@ -392,6 +440,21 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+@@ -392,6 +440,31 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
        HdCyclesRenderSettingsTokens->sampleOffset,
        VtValue(0),
    });
@@ -3088,10 +3088,20 @@ index 1eb7dd853..823518631 100644
 +      HdCyclesRenderSettingsTokens->snapshotPath,
 +      VtValue(std::string()),
 +  });
++  descriptors.push_back({
++      "Enabled AOVs",
++      HdCyclesRenderSettingsTokens->enabledAovs,
++      VtValue(std::string("combined")),
++  });
++  descriptors.push_back({
++      "Export AOVs",
++      HdCyclesRenderSettingsTokens->exportAovs,
++      VtValue(std::string()),
++  });
  
    for (const SocketType &socket : scene->integrator->type->inputs) {
      descriptors.push_back({socket.ui_name.string(),
-@@ -432,6 +495,40 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -432,6 +505,64 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
      session->params.use_sample_subset = session->params.sample_subset_offset > 0;
      ++_settingsVersion;
    }
@@ -3129,10 +3139,34 @@ index 1eb7dd853..823518631 100644
 +      _renderParam->SaveSnapshot(outPath);
 +    }
 +  }
++  else if (key == HdCyclesRenderSettingsTokens->enabledAovs) {
++    std::string csv;
++    if (value.IsHolding<TfToken>()) {
++      csv = value.UncheckedGet<TfToken>().GetString();
++    }
++    else {
++      csv = VtValue::Cast<std::string>(value).GetWithDefault(std::string("combined"));
++    }
++    if (_renderParam->SetEnabledAovs(csv)) {
++      ++_settingsVersion;
++    }
++  }
++  else if (key == HdCyclesRenderSettingsTokens->exportAovs) {
++    std::string spec;
++    if (value.IsHolding<TfToken>()) {
++      spec = value.UncheckedGet<TfToken>().GetString();
++    }
++    else {
++      spec = VtValue::Cast<std::string>(value).GetWithDefault(std::string());
++    }
++    if (!spec.empty()) {
++      _renderParam->ExportAovs(spec);
++    }
++  }
    else {
      const std::string &keyString = key.GetString();
      if (keyString.rfind("cycles:integrator:", 0) == 0) {
-@@ -470,6 +567,15 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+@@ -470,6 +601,21 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
    if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
      return VtValue((session->params.use_sample_subset) ? session->params.sample_subset_offset : 0);
    }
@@ -3145,14 +3179,20 @@ index 1eb7dd853..823518631 100644
 +  if (key == HdCyclesRenderSettingsTokens->snapshotPath) {
 +    return VtValue(std::string());
 +  }
++  if (key == HdCyclesRenderSettingsTokens->enabledAovs) {
++    return VtValue(_renderParam->GetEnabledAovs());
++  }
++  if (key == HdCyclesRenderSettingsTokens->exportAovs) {
++    return VtValue(std::string());
++  }
  
    const std::string &keyString = key.GetString();
    if (keyString.rfind("cycles:integrator:", 0) == 0) {
 diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
-index 8898fcbb3..5671966da 100644
+index 8898fcbb3..1e5a78288 100644
 --- a/src/hydra/render_delegate.h
 +++ b/src/hydra/render_delegate.h
-@@ -22,7 +22,10 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -22,7 +22,12 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
      ((threads, "cycles:threads")) \
      ((timeLimit, "cycles:time_limit")) \
      ((samples, "cycles:samples")) \
@@ -3160,11 +3200,13 @@ index 8898fcbb3..5671966da 100644
 +    ((sampleOffset, "cycles:sample_offset")) \
 +    ((displayPass, "cycles:display_pass")) \
 +    ((paused, "cycles:paused")) \
-+    ((snapshotPath, "cycles:snapshot_path"))
++    ((snapshotPath, "cycles:snapshot_path")) \
++    ((enabledAovs, "cycles:enabled_aovs")) \
++    ((exportAovs, "cycles:export_aovs"))
  // clang-format on
  
  TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
-@@ -96,6 +99,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
+@@ -96,6 +101,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
   private:
    PXR_NS::Hgi *_hgi = nullptr;
    std::unique_ptr<HdCyclesSession> _renderParam;
@@ -3255,7 +3297,7 @@ index 7cdfc0b72..2365f9a0c 100644
  
  void HdCyclesRenderPass::_MarkCollectionDirty() {}
 diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
-index 9c5c5587f..626b464ba 100644
+index 9c5c5587f..e5fc3faa9 100644
 --- a/src/hydra/session.cpp
 +++ b/src/hydra/session.cpp
 @@ -4,6 +4,7 @@
@@ -3283,7 +3325,7 @@ index 9c5c5587f..626b464ba 100644
  
  HDCYCLES_NAMESPACE_OPEN_SCOPE
  
-@@ -26,6 +37,107 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
+@@ -26,6 +37,208 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
      {HdAovTokens->instanceId, PASS_AOV_VALUE},
  };
  
@@ -3316,6 +3358,107 @@ index 9c5c5587f..626b464ba 100644
 +{
 +  const auto it = kDisplayPassMap.find(passName.GetString());
 +  return (it != kDisplayPassMap.end()) ? it->second : PASS_COMBINED;
++}
++
++std::string PassNameFromType(PassType type)
++{
++  for (const auto &kv : kDisplayPassMap) {
++    if (kv.second == type) {
++      return kv.first;
++    }
++  }
++  return "combined";
++}
++
++std::vector<std::string> ParseCsvAovList(const std::string &csv)
++{
++  std::vector<std::string> out;
++  size_t pos = 0;
++  while (pos < csv.size()) {
++    const size_t sep = csv.find_first_of(",; ", pos);
++    std::string tok = (sep == std::string::npos) ? csv.substr(pos) : csv.substr(pos, sep - pos);
++    pos = (sep == std::string::npos) ? csv.size() : (sep + 1);
++    std::transform(tok.begin(), tok.end(), tok.begin(), [](unsigned char c) {
++      return static_cast<char>(std::tolower(c));
++    });
++    if (tok.empty() || kDisplayPassMap.find(tok) == kDisplayPassMap.end()) {
++      continue;
++    }
++    if (std::find(out.begin(), out.end(), tok) == out.end()) {
++      out.push_back(tok);
++    }
++  }
++  if (out.empty()) {
++    out.push_back("combined");
++  }
++  // Ensure combined beauty is always first when present (or prepend if missing)
++  auto it = std::find(out.begin(), out.end(), "combined");
++  if (it == out.end()) {
++    out.insert(out.begin(), "combined");
++  }
++  else if (it != out.begin()) {
++    out.erase(it);
++    out.insert(out.begin(), "combined");
++  }
++  return out;
++}
++
++std::vector<std::string> ChannelNamesForPass(const std::string &passName, int numChannels)
++{
++  if (passName == "combined") {
++    if (numChannels == 4) {
++      return {"R", "G", "B", "A"};
++    }
++    if (numChannels == 3) {
++      return {"R", "G", "B"};
++    }
++  }
++  if (numChannels == 1) {
++    if (passName == "depth") {
++      return {"depth.Z"};
++    }
++    return {passName + ".Y"};
++  }
++  if (passName == "normal" || passName == "position" || passName == "denoising_normal") {
++    return {passName + ".X", passName + ".Y", passName + ".Z"};
++  }
++  if (passName == "uv") {
++    return {"uv.U", "uv.V", "uv.W"};
++  }
++  std::vector<std::string> names;
++  const char *rgba[4] = {"R", "G", "B", "A"};
++  for (int c = 0; c < numChannels && c < 4; ++c) {
++    names.push_back(passName + "." + rgba[c]);
++  }
++  return names;
++}
++
++std::filesystem::path InsertAovSuffixBeforeFrame(const std::filesystem::path &basePath,
++                                                 const std::string &aovName)
++{
++  if (aovName == "combined") {
++    return basePath;
++  }
++  const std::filesystem::path dir = basePath.parent_path();
++  const std::string ext = basePath.extension().string();
++  const std::string stem = basePath.stem().string();
++
++  // Check if stem ends with ".<digits>" (e.g. "shot.0001")
++  const size_t dot = stem.rfind('.');
++  if (dot != std::string::npos && dot + 1 < stem.size()) {
++    bool allDigits = true;
++    for (size_t i = dot + 1; i < stem.size(); ++i) {
++      if (!std::isdigit(static_cast<unsigned char>(stem[i]))) {
++        allDigits = false;
++        break;
++      }
++    }
++    if (allDigits) {
++      const std::string newName = stem.substr(0, dot) + "_" + aovName + stem.substr(dot) + ext;
++      return dir / newName;
++    }
++  }
++  return dir / (stem + "_" + aovName + ext);
 +}
 +
 +inline uint8_t LinearToSRGB8(float v)
@@ -3391,45 +3534,65 @@ index 9c5c5587f..626b464ba 100644
  }  // namespace
  
  SceneLock::SceneLock(const HdRenderParam *renderParam)
-@@ -187,8 +299,19 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -187,8 +400,21 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
    const vector<Pass *> &scene_passes = scene->passes;
    scene->delete_nodes(set<Pass *>(scene_passes.begin(), scene_passes.end()));
  
 +  TfToken activeDisplayPass;
++  std::vector<std::string> enabledAovs;
    // Update passes with requested AOV bindings
 -  _aovBindings = aovBindings;
 +  {
 +    const thread_scoped_lock lock(_aovMutex);
 +    _aovBindings = aovBindings;
 +    activeDisplayPass = _displayPass;
++    enabledAovs = _enabledAovs;
 +    _displayPassDirty = false;
 +  }
 +
 +  const PassType displayType = ResolveDisplayPassType(activeDisplayPass);
 +  std::string displayBufferName = "color";
-+  bool displayTypeAdded = false;
++  std::set<PassType> addedPassTypes;
 +
    for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
      const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
      if (cyclesAov == kAovToPass.end()) {
-@@ -204,15 +327,40 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -204,15 +430,58 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
      pass->set_type(type);
      pass->set_mode(mode);
      pass->set_name(ustring(aovBinding.aovName.GetString()));
++    addedPassTypes.insert(type);
 +
 +    if (type == displayType) {
-+      displayTypeAdded = true;
 +      displayBufferName = aovBinding.aovName.GetString();
 +    }
 +  }
 +
-+  if (!displayTypeAdded && displayType != PASS_NONE) {
++  if (displayType != PASS_NONE && addedPassTypes.find(displayType) == addedPassTypes.end()) {
 +    const std::string passName = "cycles_display_" + activeDisplayPass.GetString();
 +    Pass *pass = scene->create_node<Pass>();
 +    pass->set_type(displayType);
 +    pass->set_mode(PassMode::DENOISED);
 +    pass->set_name(ustring(passName));
++    addedPassTypes.insert(displayType);
 +    displayBufferName = passName;
++  }
++
++  // Ensure all production-enabled AOVs are allocated alongside Hydra & display passes
++  for (const std::string &aovName : enabledAovs) {
++    const auto it = kDisplayPassMap.find(aovName);
++    if (it == kDisplayPassMap.end()) {
++      continue;
++    }
++    const PassType ptype = it->second;
++    if (addedPassTypes.find(ptype) != addedPassTypes.end()) {
++      continue;
++    }
++    Pass *pass = scene->create_node<Pass>();
++    pass->set_type(ptype);
++    pass->set_mode(PassMode::DENOISED);
++    pass->set_name(ustring("cycles_aov_" + aovName));
++    addedPassTypes.insert(ptype);
 +  }
 +
 +  {
@@ -3454,7 +3617,7 @@ index 9c5c5587f..626b464ba 100644
      }
    }
  
-@@ -221,4 +369,267 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
+@@ -221,4 +490,498 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
    }
  }
  
@@ -3494,6 +3657,31 @@ index 9c5c5587f..626b464ba 100644
 +{
 +  const thread_scoped_lock lock(_aovMutex);
 +  return _displayPassBufferName;
++}
++
++std::string HdCyclesSession::GetEnabledAovs() const
++{
++  const thread_scoped_lock lock(_aovMutex);
++  std::string joined;
++  for (size_t i = 0; i < _enabledAovs.size(); ++i) {
++    if (i > 0) {
++      joined += ",";
++    }
++    joined += _enabledAovs[i];
++  }
++  return joined;
++}
++
++bool HdCyclesSession::SetEnabledAovs(const std::string &csvPasses)
++{
++  const std::vector<std::string> parsed = ParseCsvAovList(csvPasses);
++  const thread_scoped_lock lock(_aovMutex);
++  if (_enabledAovs == parsed) {
++    return false;
++  }
++  _enabledAovs = parsed;
++  _displayPassDirty = true;
++  return true;
 +}
 +
 +bool HdCyclesSession::SaveSnapshot(const std::string &filePath)
@@ -3588,6 +3776,212 @@ index 9c5c5587f..626b464ba 100644
 +  }
 +
 +  return true;
++}
++
++bool HdCyclesSession::ExportAovs(const std::string &exportSpec)
++{
++  if (exportSpec.empty() || !session) {
++    return false;
++  }
++
++  // Format: "<filepath>" or "<filepath>|multilayer" or "<filepath>|separate"
++  std::string filePath = exportSpec;
++  std::string modeStr;
++  const size_t bar = exportSpec.rfind('|');
++  if (bar != std::string::npos) {
++    filePath = exportSpec.substr(0, bar);
++    modeStr = exportSpec.substr(bar + 1);
++    std::transform(modeStr.begin(), modeStr.end(), modeStr.begin(), [](unsigned char c) {
++      return static_cast<char>(std::tolower(c));
++    });
++  }
++  if (filePath.empty()) {
++    return false;
++  }
++
++  std::filesystem::path basePath(filePath);
++  std::error_code ec;
++  if (basePath.has_parent_path()) {
++    std::filesystem::create_directories(basePath.parent_path(), ec);
++  }
++
++  std::string ext = basePath.extension().string();
++  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++
++  const bool isExr = (ext == ".exr");
++  const bool isFloatFormat = (ext == ".exr" || ext == ".hdr");
++  const bool isJpeg = (ext == ".jpg" || ext == ".jpeg");
++  const bool multilayer = isExr && (modeStr != "separate");
++
++  std::vector<std::string> enabledNames;
++  {
++    const thread_scoped_lock lock(_aovMutex);
++    enabledNames = _enabledAovs;
++  }
++  if (enabledNames.empty()) {
++    enabledNames.push_back("combined");
++  }
++
++  vector<PassType> passTypes;
++  for (const std::string &name : enabledNames) {
++    const auto it = kDisplayPassMap.find(name);
++    if (it != kDisplayPassMap.end()) {
++      passTypes.push_back(it->second);
++    }
++  }
++  if (passTypes.empty()) {
++    passTypes.push_back(PASS_COMBINED);
++  }
++
++  int width = 0;
++  int height = 0;
++  vector<Session::ReadPassOutput> readPasses;
++  if (!session->read_passes_pixels(passTypes, width, height, readPasses) || width <= 0 ||
++      height <= 0 || readPasses.empty())
++  {
++    TF_WARN("[hdCycles] Cannot export AOVs to '%s': no rendered pixels available.",
++            filePath.c_str());
++    return false;
++  }
++
++  const size_t numPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
++
++  if (multilayer) {
++    int totalChannels = 0;
++    std::vector<std::string> channelNames;
++    for (const Session::ReadPassOutput &rp : readPasses) {
++      const std::string pname = PassNameFromType(rp.type);
++      const std::vector<std::string> cnames = ChannelNamesForPass(pname, rp.num_channels);
++      for (const std::string &cn : cnames) {
++        channelNames.push_back(cn);
++      }
++      totalChannels += rp.num_channels;
++    }
++
++    auto out = ImageOutput::create(filePath);
++    if (!out) {
++      TF_WARN("[hdCycles] OIIO could not create multilayer EXR '%s': %s",
++              filePath.c_str(),
++              OIIO::geterror().c_str());
++      return false;
++    }
++
++    ImageSpec spec(width, height, totalChannels, OIIO::TypeDesc::FLOAT);
++    spec.channelnames = channelNames;
++    spec.attribute("compression", "zip");
++    spec.attribute("Software", "Cycles USD for Maya (hdCycles)");
++
++    if (!out->open(filePath, spec)) {
++      TF_WARN("[hdCycles] Failed to open multilayer EXR '%s': %s",
++              filePath.c_str(),
++              out->geterror().c_str());
++      return false;
++    }
++
++    std::vector<float> interleaved(numPixels * static_cast<size_t>(totalChannels), 0.0f);
++    for (int y = 0; y < height; ++y) {
++      const size_t srcRow = static_cast<size_t>(height - 1 - y);
++      const size_t dstRow = static_cast<size_t>(y);
++      int chOffset = 0;
++      for (const Session::ReadPassOutput &rp : readPasses) {
++        const int nc = rp.num_channels;
++        const float *srcBase = rp.pixels.data() + srcRow * static_cast<size_t>(width) * nc;
++        float *dstBase = interleaved.data() + dstRow * static_cast<size_t>(width) * totalChannels;
++        for (int x = 0; x < width; ++x) {
++          for (int c = 0; c < nc; ++c) {
++            dstBase[static_cast<size_t>(x) * totalChannels + chOffset + c] =
++                srcBase[static_cast<size_t>(x) * nc + c];
++          }
++        }
++        chOffset += nc;
++      }
++    }
++
++    const bool ok = out->write_image(OIIO::TypeDesc::FLOAT, interleaved.data());
++    out->close();
++    if (!ok) {
++      TF_WARN("[hdCycles] Failed writing multilayer EXR '%s': %s",
++              filePath.c_str(),
++              out->geterror().c_str());
++      return false;
++    }
++    return true;
++  }
++
++  // Separate file per AOV
++  bool allOk = true;
++  for (const Session::ReadPassOutput &rp : readPasses) {
++    const std::string pname = PassNameFromType(rp.type);
++    const std::filesystem::path aovPath = InsertAovSuffixBeforeFrame(basePath, pname);
++    const std::string outStr = aovPath.string();
++
++    auto out = ImageOutput::create(outStr);
++    if (!out) {
++      TF_WARN("[hdCycles] OIIO could not create '%s': %s", outStr.c_str(), OIIO::geterror().c_str());
++      allOk = false;
++      continue;
++    }
++
++    if (isFloatFormat) {
++      const int nc = rp.num_channels;
++      ImageSpec spec(width, height, nc, OIIO::TypeDesc::FLOAT);
++      spec.channelnames = ChannelNamesForPass(pname, nc);
++      spec.attribute("Software", "Cycles USD for Maya (hdCycles)");
++      if (isExr) {
++        spec.attribute("compression", "zip");
++      }
++      if (!out->open(outStr, spec)) {
++        TF_WARN("[hdCycles] Failed opening '%s': %s", outStr.c_str(), out->geterror().c_str());
++        allOk = false;
++        continue;
++      }
++      std::vector<float> flipped(numPixels * static_cast<size_t>(nc), 0.0f);
++      const size_t rowFloats = static_cast<size_t>(width) * static_cast<size_t>(nc);
++      for (int y = 0; y < height; ++y) {
++        const float *srcRow = rp.pixels.data() + static_cast<size_t>(height - 1 - y) * rowFloats;
++        float *dstRow = flipped.data() + static_cast<size_t>(y) * rowFloats;
++        std::copy(srcRow, srcRow + rowFloats, dstRow);
++      }
++      const bool ok = out->write_image(OIIO::TypeDesc::FLOAT, flipped.data());
++      out->close();
++      allOk &= ok;
++    }
++    else {
++      const int outCh = isJpeg ? 3 : 4;
++      ImageSpec spec(width, height, outCh, OIIO::TypeDesc::UINT8);
++      spec.attribute("Software", "Cycles USD for Maya (hdCycles)");
++      if (!out->open(outStr, spec)) {
++        TF_WARN("[hdCycles] Failed opening '%s': %s", outStr.c_str(), out->geterror().c_str());
++        allOk = false;
++        continue;
++      }
++      const int nc = rp.num_channels;
++      std::vector<uint8_t> pixels8(numPixels * static_cast<size_t>(outCh), 255);
++      for (int y = 0; y < height; ++y) {
++        const float *srcRow = rp.pixels.data() + static_cast<size_t>(height - 1 - y) * width * nc;
++        uint8_t *dstRow = pixels8.data() + static_cast<size_t>(y) * width * outCh;
++        for (int x = 0; x < width; ++x) {
++          const float r = srcRow[x * nc + 0];
++          const float g = (nc >= 2) ? srcRow[x * nc + 1] : r;
++          const float b = (nc >= 3) ? srcRow[x * nc + 2] : r;
++          const float a = (nc >= 4) ? srcRow[x * nc + 3] : 1.0f;
++          dstRow[x * outCh + 0] = LinearToSRGB8(r);
++          dstRow[x * outCh + 1] = LinearToSRGB8(g);
++          dstRow[x * outCh + 2] = LinearToSRGB8(b);
++          if (outCh == 4) {
++            dstRow[x * outCh + 3] = LinearAlpha8(a);
++          }
++        }
++      }
++      const bool ok = out->write_image(OIIO::TypeDesc::UINT8, pixels8.data());
++      out->close();
++      allOk &= ok;
++    }
++  }
++
++  return allOk;
 +}
 +
 +void HdCyclesSession::SetRenderStatsCache(int width, int height, bool useDenoise)
@@ -3723,7 +4117,7 @@ index 9c5c5587f..626b464ba 100644
 +
  HDCYCLES_NAMESPACE_CLOSE_SCOPE
 diff --git a/src/hydra/session.h b/src/hydra/session.h
-index c3590299f..49ccf5736 100644
+index c3590299f..3c1549ce1 100644
 --- a/src/hydra/session.h
 +++ b/src/hydra/session.h
 @@ -9,6 +9,10 @@
@@ -3737,7 +4131,7 @@ index c3590299f..49ccf5736 100644
  #include <pxr/imaging/hd/renderDelegate.h>
  
  HDCYCLES_NAMESPACE_OPEN_SCOPE
-@@ -57,23 +61,57 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+@@ -57,23 +61,64 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
  
    PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
    {
@@ -3753,21 +4147,21 @@ index c3590299f..49ccf5736 100644
  
 -  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindings() const
 +  PXR_NS::HdRenderPassAovBindingVector GetAovBindings() const
-+  {
+   {
 +    const CCL_NS::thread_scoped_lock lock(_aovMutex);
-+    return _aovBindings;
-+  }
-+
+     return _aovBindings;
+   }
+ 
 +  CCL_NS::thread_mutex &GetAovMutex() const
 +  {
 +    return _aovMutex;
 +  }
 +
 +  const PXR_NS::HdRenderPassAovBindingVector &GetAovBindingsUnsafe() const
-   {
-     return _aovBindings;
-   }
- 
++  {
++    return _aovBindings;
++  }
++
 +  const PXR_NS::HdRenderPassAovBinding &GetDisplayAovBindingUnsafe() const
 +  {
 +    return _displayAovBinding;
@@ -3783,8 +4177,15 @@ index c3590299f..49ccf5736 100644
 +  bool IsDisplayPassDirty() const;
 +  std::string GetDisplayPassBufferName() const;
 +
++  /* Multi-AOV allocation for production multi-layer EXR or per-AOV export. */
++  std::string GetEnabledAovs() const;
++  bool SetEnabledAovs(const std::string &csvPasses);
++
 +  /* Direct snapshot export of current rendered display pass (.exr/.hdr float32 or .png/.jpg sRGB). */
 +  bool SaveSnapshot(const std::string &filePath);
++
++  /* Export all enabled AOVs as a single multi-layer OpenEXR or separate per-AOV files. */
++  bool ExportAovs(const std::string &exportSpec);
 +
 +  /* Cached viewport state updated from RenderPass/OutputDriver for lock-free stats export. */
 +  void SetRenderStatsCache(int width, int height, bool useDenoise);
@@ -3796,7 +4197,7 @@ index c3590299f..49ccf5736 100644
    CCL_NS::Session *session;
    bool keep_nodes;
  
-@@ -81,8 +119,18 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+@@ -81,8 +126,19 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    const bool _ownCyclesSession;
    double _stageMetersPerUnit = 0.01;
    PXR_NS::TfToken _stageUpAxis = PXR_NS::TfToken("Y");
@@ -3805,6 +4206,7 @@ index c3590299f..49ccf5736 100644
    PXR_NS::HdRenderPassAovBinding _displayAovBinding;
 +  PXR_NS::TfToken _displayPass = PXR_NS::TfToken("combined");
 +  std::string _displayPassBufferName = "color";
++  std::vector<std::string> _enabledAovs = {"combined"};
 +  bool _displayPassDirty = false;
 +  std::atomic<int> _cachedWidth{0};
 +  std::atomic<int> _cachedHeight{0};
@@ -3816,7 +4218,7 @@ index c3590299f..49ccf5736 100644
    CCL_NS::set<CCL_NS::Geometry *> _deletedGeometry;
    CCL_NS::set<CCL_NS::Shader *> _deletedShaders;
 diff --git a/src/session/session.cpp b/src/session/session.cpp
-index 26b4501d8..480137e6d 100644
+index 26b4501d8..8eb893057 100644
 --- a/src/session/session.cpp
 +++ b/src/session/session.cpp
 @@ -6,6 +6,7 @@
@@ -3827,7 +4229,7 @@ index 26b4501d8..480137e6d 100644
  #include "integrator/path_trace.h"
  #include "scene/background.h"
  #include "scene/camera.h"
-@@ -655,6 +656,84 @@ void Session::set_pause(bool pause)
+@@ -655,6 +656,161 @@ void Session::set_pause(bool pause)
    }
  }
  
@@ -3909,11 +4311,88 @@ index 26b4501d8..480137e6d 100644
 +  return true;
 +}
 +
++bool Session::read_passes_pixels(const vector<PassType> &pass_types,
++                                 int &width,
++                                 int &height,
++                                 vector<ReadPassOutput> &outputs)
++{
++  width = 0;
++  height = 0;
++  outputs.clear();
++
++  if (!scene || !path_trace_ || pass_types.empty()) {
++    return false;
++  }
++
++  /* Lock in the same order as run_update_for_next_iteration (scene -> buffers). */
++  const thread_scoped_lock scene_lock(scene->mutex);
++  const thread_scoped_lock buffers_lock(buffers_mutex_);
++
++  const int num_samples = path_trace_->get_num_render_tile_samples();
++  if (num_samples <= 0) {
++    return false;
++  }
++
++  const int2 tile_size = path_trace_->get_render_tile_size();
++  if (tile_size.x <= 0 || tile_size.y <= 0) {
++    return false;
++  }
++
++  const BufferParams &bp = path_trace_->get_render_tile_params();
++  path_trace_->copy_render_tile_from_device();
++
++  const size_t num_pixels = static_cast<size_t>(tile_size.x) * static_cast<size_t>(tile_size.y);
++
++  for (const PassType req_type : pass_types) {
++    const BufferPass *pass = nullptr;
++    if (path_trace_->has_denoised_result()) {
++      pass = bp.find_pass(req_type, PassMode::DENOISED);
++    }
++    if (!pass) {
++      pass = bp.find_pass(req_type, PassMode::NOISY);
++    }
++    if (!pass) {
++      continue;
++    }
++
++    pass = bp.get_actual_display_pass(pass);
++    if (!pass) {
++      continue;
++    }
++
++    const int nc = max(1, min(4, pass->get_info().num_components));
++    ReadPassOutput out;
++    out.type = req_type;
++    out.num_channels = nc;
++    out.pixels.resize(num_pixels * static_cast<size_t>(nc), 0.0f);
++
++    PassAccessor::PassAccessInfo pass_access_info(*pass);
++    pass_access_info.use_approximate_shadow_catcher = bp.use_approximate_shadow_catcher;
++    pass_access_info.use_approximate_shadow_catcher_background =
++        bp.use_approximate_shadow_catcher && !bp.use_transparent_background;
++
++    const PassAccessorCPU pass_accessor(pass_access_info, bp.exposure, num_samples);
++    const PassAccessor::Destination destination(out.pixels.data(), nc);
++
++    if (path_trace_->get_render_tile_pixels(pass_accessor, destination)) {
++      outputs.push_back(std::move(out));
++    }
++  }
++
++  if (outputs.empty()) {
++    return false;
++  }
++
++  width = tile_size.x;
++  height = tile_size.y;
++  return true;
++}
++
  void Session::set_navigating(bool navigating)
  {
    eviction_manager_.set_navigating(navigating);
 diff --git a/src/session/session.h b/src/session/session.h
-index f86f12646..06c8f83b0 100644
+index f86f12646..958dab858 100644
 --- a/src/session/session.h
 +++ b/src/session/session.h
 @@ -4,6 +4,7 @@
@@ -3924,7 +4403,7 @@ index f86f12646..06c8f83b0 100644
  #include <functional>
  
  #include "device/device.h"
-@@ -141,8 +142,12 @@ class Session {
+@@ -141,8 +142,24 @@ class Session {
    void reset(const SessionParams &session_params, const BufferParams &buffer_params);
  
    void set_pause(bool pause);
@@ -3934,10 +4413,22 @@ index f86f12646..06c8f83b0 100644
 +  /* Read current display pass pixels (RGBA float32, bottom-up) safely from the active tile. */
 +  bool read_display_pass_pixels(int &width, int &height, vector<float> &rgba);
 +
++  struct ReadPassOutput {
++    PassType type = PASS_NONE;
++    int num_channels = 0;
++    vector<float> pixels;
++  };
++
++  /* Copy active render tile from device once and read multiple passes safely. */
++  bool read_passes_pixels(const vector<PassType> &pass_types,
++                          int &width,
++                          int &height,
++                          vector<ReadPassOutput> &outputs);
++
    void set_samples(const int samples);
    void set_time_limit(const double time_limit);
  
-@@ -232,7 +237,7 @@ class Session {
+@@ -232,7 +249,7 @@ class Session {
      SESSION_THREAD_END,
    } session_thread_state_ = SESSION_THREAD_WAIT;
  

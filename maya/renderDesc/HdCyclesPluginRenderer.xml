@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!DOCTYPE renderer SYSTEM "renderer.dtd">
+<renderer desc="Cycles USD (Hydra Cycles) renderer">
+    <melheader s='string $opt=""; string $rl=""; string $rp=""; float $resize=-1.; int $interactive=0; loadPlugin -quiet mayaUsdPlugin; loadPlugin -quiet mayaHydra; mayaHydraRenderRegion -e -c;'/>
+    <meltrailer s='setMayaSoftwareLayers($rl, $rp); setImageSizePercent($resize); mayaBatchRenderProcedure($interactive, "", "", "HdCyclesPlugin", $opt);'/>
+    <sep/>
+    <sep desc="Resolution options"/>
+    <mel n="x" s="mayaHydraSetRenderWidth(%1)" t="int" p="1" h="Set X resolution of the final image"/>
+    <mel n="y" s="mayaHydraSetRenderHeight(%1)" t="int" p="1" h="Set Y resolution of the final image"/>
+    <mel n="reg" s="mayaHydraSetCropRegion(%1,%2,%3,%4)" p="4" t="int int int int" h="Set crop region pixel boundary (left, right, bottom, top)"/>
+    <sep/>
+    <sep desc="Frame numbering options"/>
+    <mel n="s" p="1" t="float" s="mayaHydraSetStartFrame(%1)" h="Starting frame for an animation sequence"/>
+    <mel n="e" p="1" t="float" s="mayaHydraSetEndFrame(%1)" h="End frame for an animation sequence"/>
+    <mel n="b" p="1" t="float" s="mayaHydraSetStep(%1)" h="By frame (step) for an animation sequence"/>
+    <sep/>
+    <sep desc="General purpose flags:"/>
+    <mel n="rd" p="1" s='mayaHydraSetRenderDirectory("%1")' t="path" h="Directory in which to store image files"/>
+    <mel n="im" p="1" s='mayaHydraSetRenderImageName("%1")' t="filename" h="Image file output name"/>
+    <mel n="of" p="1" s='mayaHydraSetRenderOutputFormat("%1")' t="format" h="Output image file format"/>
+    <sep/>
+    <sep desc="Camera options"/>
+    <mel n="cam" p="1" s='mayaHydraSetRenderCamera("%1")' t="name" h="Specify which camera to be rendered"/>
+    <sep/>
+</renderer>

@@ -19,6 +19,9 @@ SHELF_NAME = "Cycles"
 SKY_WIN_NAME = "CyclesPhysicalSkyUI"
 SETTINGS_WIN_NAME = "CyclesRenderSettingsUI"
 MONITOR_WIN_NAME = "CyclesLiveMonitorUI"
+AOV_WIN_NAME = "CyclesAovManagerUI"
+SEQ_WIN_NAME = "CyclesRenderSequenceUI"
+HDRI_WIN_NAME = "CyclesHdriDomeUI"
 
 LABEL_WIDTH = 146
 
@@ -877,24 +880,20 @@ def show_monitor_ui():
 
 
 # ---------------------------------------------------------------------------
-# Cycles Render Settings Window (Aligned PySide6 Studio Layout)
+# Cycles Render Settings Panel (Reusable in Maya Render Settings & Standalone)
 # ---------------------------------------------------------------------------
 
-class CyclesRenderSettingsDialog(QtWidgets.QDialog):
-    """Cleanly aligned PySide6 Render Settings window for Cycles (hdCycles)."""
+class CyclesSettingsPanel(QtWidgets.QWidget):
+    """Reusable aligned PySide6 Cycles USD settings widget."""
 
-    def __init__(self, parent=None):
+    def __init__(self, embedded=False, parent=None):
         super().__init__(parent)
-        self.setObjectName(SETTINGS_WIN_NAME)
-        self.setWindowTitle("Cycles Render Settings")
-        self.resize(490, 760)
-        self.setMinimumWidth(460)
+        self._embedded = embedded
         self.setStyleSheet(_STUDIO_QSS)
-
         tools.ensure_render_globals()
 
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setContentsMargins(6 if embedded else 0, 6 if embedded else 0, 6 if embedded else 0, 6 if embedded else 0)
         outer.setSpacing(8)
 
         scroll = QtWidgets.QScrollArea()
@@ -920,7 +919,6 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
 
         def _add_float(sec, label, key, vmin, vmax, fmax, default, dec=3):
             raw_val = float(_get(key, default))
-            # Cycles initializes some distances (like ao_distance) to FLT_MAX (~3.4e38)
             if raw_val > fmax or raw_val < 0.0:
                 raw_val = float(default)
             ctrl = _FloatSliderControl(
@@ -953,11 +951,25 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
             sec.add_row(label, combo)
             return combo
 
-        # --- 1. Device, Viewport & AOV Output ---
-        dev_sec = _CollapsibleSection("Compute Device, Viewport && AOV Output", collapsed=False)
-        dev_sec.add_row("Compute Device", _DeviceSelectorBar())
+        # --- 1. Device, Viewport & Production Output ---
+        dev_sec = _CollapsibleSection("Compute Device, Viewport && Output", collapsed=False)
+        self._dev_bar = _DeviceSelectorBar()
+        dev_sec.add_row("Compute Device", self._dev_bar)
+
+        import cycles_maya_render as render_mod
+        cur_fmt = render_mod.get_output_format()
+        fmt_cb = QtWidgets.QComboBox()
+        for lbl, ext in render_mod.OUTPUT_FORMATS:
+            fmt_cb.addItem(lbl, ext)
+        for i, (_, ext) in enumerate(render_mod.OUTPUT_FORMATS):
+            if ext == cur_fmt:
+                fmt_cb.setCurrentIndex(i)
+                break
+        fmt_cb.currentIndexChanged.connect(lambda idx: render_mod.set_output_format(fmt_cb.itemData(idx)))
+        dev_sec.add_row("Output Format", fmt_cb)
 
         vp_row = QtWidgets.QHBoxLayout()
+        vp_row.setContentsMargins(0, 0, 0, 0)
         vp_row.setSpacing(6)
         act_btn = QtWidgets.QPushButton("Activate Cycles Viewport")
         act_btn.clicked.connect(lambda: tools.activate_cycles_viewport())
@@ -967,7 +979,6 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         vp_row.addWidget(vp2_btn, 1)
         vp_wrap = QtWidgets.QWidget()
         vp_wrap.setLayout(vp_row)
-        vp_row.setContentsMargins(0, 0, 0, 0)
         dev_sec.add_row("Viewport", vp_wrap)
 
         cur_aov = str(_get("cycles:display_pass", "combined")).lower()
@@ -984,19 +995,19 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         out_row = QtWidgets.QHBoxLayout()
         out_row.setContentsMargins(0, 0, 0, 0)
         out_row.setSpacing(6)
-        pause_btn = QtWidgets.QPushButton("Pause / Resume")
-        pause_btn.clicked.connect(lambda: tools.toggle_pause())
-        snap_btn = QtWidgets.QPushButton("Save EXR / PNG...")
-        snap_btn.setProperty("accent", "primary")
-        snap_btn.clicked.connect(lambda: tools.save_snapshot())
+        rv_btn = QtWidgets.QPushButton("Render Frame")
+        rv_btn.setProperty("accent", "primary")
+        rv_btn.clicked.connect(lambda: render_mod.render_current_frame())
+        seq_btn = QtWidgets.QPushButton("Render Sequence...")
+        seq_btn.clicked.connect(lambda: show_render_sequence_ui())
         mon_btn = QtWidgets.QPushButton("Live Monitor")
         mon_btn.clicked.connect(lambda: show_monitor_ui())
-        out_row.addWidget(pause_btn)
-        out_row.addWidget(snap_btn, 1)
+        out_row.addWidget(rv_btn, 1)
+        out_row.addWidget(seq_btn, 1)
         out_row.addWidget(mon_btn)
         out_wrap = QtWidgets.QWidget()
         out_wrap.setLayout(out_row)
-        dev_sec.add_row("Actions", out_wrap)
+        dev_sec.add_row("Production", out_wrap)
         body.addWidget(dev_sec)
 
         # --- 2. Sampling ---
@@ -1076,11 +1087,38 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
 
         body.addStretch(1)
 
-        # Footer
+    def refresh_values(self):
+        self._dev_bar.refresh_highlight()
+
+
+class CyclesRenderSettingsDialog(QtWidgets.QDialog):
+    """Standalone PySide6 Render Settings window for Cycles USD."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName(SETTINGS_WIN_NAME)
+        self.setWindowTitle("Cycles USD Render Settings")
+        self.resize(500, 760)
+        self.setMinimumWidth(465)
+        self.setStyleSheet(_STUDIO_QSS)
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+
+        self._panel = CyclesSettingsPanel(embedded=False, parent=self)
+        outer.addWidget(self._panel, 1)
+
         footer = QtWidgets.QHBoxLayout()
         footer.setSpacing(8)
-        ref_btn = QtWidgets.QPushButton("Refresh Values")
+        aov_btn = QtWidgets.QPushButton("AOV Manager...")
+        aov_btn.clicked.connect(lambda: show_aov_manager_ui())
+        rs_btn = QtWidgets.QPushButton("Maya Render Settings...")
+        rs_btn.clicked.connect(lambda: _open_maya_rs())
+        ref_btn = QtWidgets.QPushButton("Refresh")
         ref_btn.clicked.connect(lambda: show_render_settings_ui())
+        footer.addWidget(aov_btn, 1)
+        footer.addWidget(rs_btn, 1)
         footer.addWidget(ref_btn)
         outer.addLayout(footer)
 
@@ -1089,11 +1127,579 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         super().closeEvent(event)
 
 
+def _open_maya_rs():
+    import cycles_maya_renderer
+    cycles_maya_renderer.open_maya_render_settings_cycles_usd()
+
+
 def show_render_settings_ui():
-    """Open the aligned PySide6 Cycles Render Settings window."""
+    """Open the aligned PySide6 Cycles USD Render Settings window."""
     _close_existing(SETTINGS_WIN_NAME)
     dlg = CyclesRenderSettingsDialog(parent=_maya_main_window())
     _OPEN_WINDOWS[SETTINGS_WIN_NAME] = dlg
+    dlg.show()
+    dlg.raise_()
+    return dlg
+
+
+# ---------------------------------------------------------------------------
+# AOV Manager Panel (Reusable in Maya Render Settings AOVs Tab & Standalone)
+# ---------------------------------------------------------------------------
+
+class CyclesAovManagerPanel(QtWidgets.QWidget):
+    """Select which Cycles AOVs to enable and export (Multi-Layer EXR or Separate Files)."""
+
+    def __init__(self, embedded=False, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(_STUDIO_QSS)
+        self._loading = True
+
+        import cycles_maya_render as render_mod
+        self._render_mod = render_mod
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(8 if embedded else 0, 8 if embedded else 0, 8 if embedded else 0, 8 if embedded else 0)
+        outer.setSpacing(10)
+
+        # Output mode & presets card
+        top_sec = _CollapsibleSection("AOV Output Configuration", collapsed=False)
+
+        self._mode_cb = QtWidgets.QComboBox()
+        for lbl, key in render_mod.AOV_MODES:
+            self._mode_cb.addItem(lbl, key)
+        cur_mode = render_mod.get_aov_mode()
+        for i, (_, key) in enumerate(render_mod.AOV_MODES):
+            if key == cur_mode:
+                self._mode_cb.setCurrentIndex(i)
+                break
+        self._mode_cb.currentIndexChanged.connect(self._on_mode_change)
+        top_sec.add_row("EXR Output Mode", self._mode_cb)
+
+        preset_row = QtWidgets.QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setSpacing(6)
+        for name, aovs in render_mod.AOV_PRESETS.items():
+            btn = QtWidgets.QPushButton(name)
+            btn.setProperty("compact", True)
+            btn.clicked.connect(lambda checked=False, lst=aovs: self._apply_preset(lst))
+            preset_row.addWidget(btn, 1)
+        preset_wrap = QtWidgets.QWidget()
+        preset_wrap.setLayout(preset_row)
+        top_sec.add_row("Quick Presets", preset_wrap)
+
+        self._summary_lbl = QtWidgets.QLabel("")
+        self._summary_lbl.setProperty("role", "muted")
+        top_sec.add_row("Active Passes", self._summary_lbl)
+        outer.addWidget(top_sec)
+
+        # Pass checkboxes card (2-column clean grid)
+        pass_sec = _CollapsibleSection("Enabled AOV Passes (Saved with Maya Scene)", collapsed=False)
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+
+        self._checks = {}
+        enabled = set(render_mod.get_enabled_aovs())
+        for idx, (label, key) in enumerate(tools.DISPLAY_PASSES):
+            cb = QtWidgets.QCheckBox(label)
+            cb.setChecked(key in enabled)
+            if key == "combined":
+                cb.setChecked(True)
+                cb.setEnabled(False)
+            else:
+                cb.toggled.connect(self._on_aovs_changed)
+            self._checks[key] = cb
+            grid.addWidget(cb, idx // 2, idx % 2)
+
+        grid_wrap = QtWidgets.QWidget()
+        grid_wrap.setLayout(grid)
+        pass_sec.add_widget(grid_wrap)
+        outer.addWidget(pass_sec)
+
+        # Direct viewport export button
+        exp_row = QtWidgets.QHBoxLayout()
+        exp_row.setSpacing(8)
+        exp_btn = QtWidgets.QPushButton("Export Enabled AOVs from Viewport...")
+        exp_btn.setProperty("accent", "primary")
+        exp_btn.clicked.connect(lambda: tools.export_viewport_aovs())
+        render_btn = QtWidgets.QPushButton("Render Frame (RenderView)")
+        render_btn.clicked.connect(lambda: render_mod.render_current_frame())
+        exp_row.addWidget(exp_btn, 1)
+        exp_row.addWidget(render_btn)
+        outer.addLayout(exp_row)
+        outer.addStretch(1)
+
+        self._loading = False
+        self._update_summary()
+
+    def _on_mode_change(self, *_):
+        if self._loading:
+            return
+        self._render_mod.set_aov_mode(self._mode_cb.currentData())
+        self._update_summary()
+
+    def _on_aovs_changed(self, *_):
+        if self._loading:
+            return
+        selected = [k for k, cb in self._checks.items() if cb.isChecked()]
+        self._render_mod.set_enabled_aovs(selected)
+        self._update_summary()
+
+    def _apply_preset(self, aov_list):
+        self._loading = True
+        try:
+            target = set(aov_list)
+            for k, cb in self._checks.items():
+                cb.setChecked(k == "combined" or k in target)
+        finally:
+            self._loading = False
+        self._on_aovs_changed()
+
+    def _update_summary(self):
+        selected = [k for k, cb in self._checks.items() if cb.isChecked()]
+        mode = self._mode_cb.currentData() or "multilayer"
+        self._summary_lbl.setText(f"{len(selected)} pass(es) enabled  •  Mode: {mode}")
+
+    def refresh_values(self):
+        self._loading = True
+        try:
+            enabled = set(self._render_mod.get_enabled_aovs())
+            for k, cb in self._checks.items():
+                cb.setChecked(k == "combined" or k in enabled)
+            cur_mode = self._render_mod.get_aov_mode()
+            for i in range(self._mode_cb.count()):
+                if self._mode_cb.itemData(i) == cur_mode:
+                    self._mode_cb.setCurrentIndex(i)
+                    break
+        finally:
+            self._loading = False
+        self._update_summary()
+
+
+class CyclesAovManagerDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName(AOV_WIN_NAME)
+        self.setWindowTitle("Cycles USD AOV Manager")
+        self.resize(510, 560)
+        self.setStyleSheet(_STUDIO_QSS)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        self._panel = CyclesAovManagerPanel(embedded=False, parent=self)
+        layout.addWidget(self._panel)
+
+    def closeEvent(self, event):
+        _OPEN_WINDOWS.pop(AOV_WIN_NAME, None)
+        super().closeEvent(event)
+
+
+def show_aov_manager_ui():
+    """Open the PySide6 Cycles USD AOV Manager dialog."""
+    _close_existing(AOV_WIN_NAME)
+    dlg = CyclesAovManagerDialog(parent=_maya_main_window())
+    _OPEN_WINDOWS[AOV_WIN_NAME] = dlg
+    dlg.show()
+    dlg.raise_()
+    return dlg
+
+
+# ---------------------------------------------------------------------------
+# Render Sequence & Production Output Dialog
+# ---------------------------------------------------------------------------
+
+class CyclesRenderSequenceDialog(QtWidgets.QDialog):
+    """Studio UI for Final Resolution, Camera, Filename/Padding, Frame Range, and Sequence Rendering."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName(SEQ_WIN_NAME)
+        self.setWindowTitle("Cycles USD Production Render & Sequence")
+        self.setMinimumWidth(520)
+        self.setStyleSheet(_STUDIO_QSS)
+
+        import cycles_maya_render as render_mod
+        self._render_mod = render_mod
+        self._loading = True
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # --- Output File & Format ---
+        out_sec = _CollapsibleSection("Output File && AOVs", collapsed=False)
+
+        dir_row = QtWidgets.QHBoxLayout()
+        dir_row.setContentsMargins(0, 0, 0, 0)
+        dir_row.setSpacing(6)
+        self._dir_edit = QtWidgets.QLineEdit(render_mod.get_output_directory())
+        self._dir_edit.setStyleSheet("QLineEdit { background: #26282C; color: #EAECEF; border: 1px solid #525761; border-radius: 4px; padding: 4px 6px; }")
+        self._dir_edit.textChanged.connect(self._update_preview)
+        browse_btn = QtWidgets.QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self._dir_edit, 1)
+        dir_row.addWidget(browse_btn)
+        dir_wrap = QtWidgets.QWidget()
+        dir_wrap.setLayout(dir_row)
+        out_sec.add_row("Output Directory", dir_wrap)
+
+        self._prefix_edit = QtWidgets.QLineEdit(render_mod.get_file_prefix())
+        self._prefix_edit.setPlaceholderText("e.g. <Scene>_<Camera> or shot01")
+        self._prefix_edit.setStyleSheet("QLineEdit { background: #26282C; color: #EAECEF; border: 1px solid #525761; border-radius: 4px; padding: 4px 6px; }")
+        self._prefix_edit.textChanged.connect(self._on_prefix_changed)
+        out_sec.add_row("File Name Prefix", self._prefix_edit)
+
+        self._fmt_cb = QtWidgets.QComboBox()
+        for lbl, ext in render_mod.OUTPUT_FORMATS:
+            self._fmt_cb.addItem(lbl, ext)
+        cur_fmt = render_mod.get_output_format()
+        for i, (_, ext) in enumerate(render_mod.OUTPUT_FORMATS):
+            if ext == cur_fmt:
+                self._fmt_cb.setCurrentIndex(i)
+                break
+        self._fmt_cb.currentIndexChanged.connect(self._on_fmt_changed)
+        out_sec.add_row("Image Format", self._fmt_cb)
+
+        aov_row = QtWidgets.QHBoxLayout()
+        aov_row.setContentsMargins(0, 0, 0, 0)
+        aov_row.setSpacing(6)
+        self._aov_info = QtWidgets.QLabel("")
+        self._aov_info.setProperty("role", "muted")
+        edit_aov_btn = QtWidgets.QPushButton("Edit AOVs...")
+        edit_aov_btn.clicked.connect(self._open_aovs)
+        aov_row.addWidget(self._aov_info, 1)
+        aov_row.addWidget(edit_aov_btn)
+        aov_wrap = QtWidgets.QWidget()
+        aov_wrap.setLayout(aov_row)
+        out_sec.add_row("Enabled AOVs", aov_wrap)
+
+        self._preview_lbl = QtWidgets.QLabel("")
+        self._preview_lbl.setProperty("role", "muted")
+        out_sec.add_row("Path Preview", self._preview_lbl)
+        root.addWidget(out_sec)
+
+        # --- Camera & Resolution ---
+        cam_sec = _CollapsibleSection("Camera && Final Resolution", collapsed=False)
+
+        self._cam_cb = QtWidgets.QComboBox()
+        all_cams = cmds.ls(type="camera", long=True) or []
+        rend_cams = render_mod.get_renderable_cameras()
+        active_cam = rend_cams[0] if rend_cams else (all_cams[0] if all_cams else "")
+        for c in all_cams:
+            parent_xform = (cmds.listRelatives(c, parent=True, fullPath=False) or [c])[0]
+            self._cam_cb.addItem(f"{parent_xform}  ({c.split('|')[-1]})", c)
+            if c == active_cam:
+                self._cam_cb.setCurrentIndex(self._cam_cb.count() - 1)
+        self._cam_cb.currentIndexChanged.connect(self._on_cam_changed)
+        cam_sec.add_row("Renderable Camera", self._cam_cb)
+
+        w, h = render_mod.get_render_resolution()
+        res_row = QtWidgets.QHBoxLayout()
+        res_row.setContentsMargins(0, 0, 0, 0)
+        res_row.setSpacing(6)
+        self._w_spin = QtWidgets.QSpinBox()
+        self._w_spin.setRange(16, 16384)
+        self._w_spin.setValue(w)
+        self._w_spin.valueChanged.connect(self._on_res_changed)
+        x_lbl = QtWidgets.QLabel("×")
+        self._h_spin = QtWidgets.QSpinBox()
+        self._h_spin.setRange(16, 16384)
+        self._h_spin.setValue(h)
+        self._h_spin.valueChanged.connect(self._on_res_changed)
+        res_row.addWidget(self._w_spin, 1)
+        res_row.addWidget(x_lbl)
+        res_row.addWidget(self._h_spin, 1)
+        res_wrap = QtWidgets.QWidget()
+        res_wrap.setLayout(res_row)
+        cam_sec.add_row("Resolution (W × H)", res_wrap)
+
+        res_pre_row = QtWidgets.QHBoxLayout()
+        res_pre_row.setContentsMargins(0, 0, 0, 0)
+        res_pre_row.setSpacing(5)
+        for lbl, pw, ph in [("HD 720", 1280, 720), ("HD 1080", 1920, 1080), ("2K", 2048, 1152), ("4K UHD", 3840, 2160)]:
+            b = QtWidgets.QPushButton(lbl)
+            b.setProperty("compact", True)
+            b.clicked.connect(lambda checked=False, ww=pw, hh=ph: self._set_res(ww, hh))
+            res_pre_row.addWidget(b, 1)
+        res_pre_wrap = QtWidgets.QWidget()
+        res_pre_wrap.setLayout(res_pre_row)
+        cam_sec.add_row("Presets", res_pre_wrap)
+        root.addWidget(cam_sec)
+
+        # --- Frame Range & Numbering ---
+        fr_sec = _CollapsibleSection("Frame Range && Numbering", collapsed=False)
+        s, e, b, pad = render_mod.get_frame_range()
+
+        fr_row = QtWidgets.QHBoxLayout()
+        fr_row.setContentsMargins(0, 0, 0, 0)
+        fr_row.setSpacing(6)
+        self._start_spin = QtWidgets.QSpinBox()
+        self._start_spin.setRange(-100000, 100000)
+        self._start_spin.setValue(int(round(s)))
+        self._start_spin.valueChanged.connect(self._on_frames_changed)
+        self._end_spin = QtWidgets.QSpinBox()
+        self._end_spin.setRange(-100000, 100000)
+        self._end_spin.setValue(int(round(e)))
+        self._end_spin.valueChanged.connect(self._on_frames_changed)
+        self._step_spin = QtWidgets.QSpinBox()
+        self._step_spin.setRange(1, 1000)
+        self._step_spin.setValue(max(1, int(round(b))))
+        self._step_spin.valueChanged.connect(self._on_frames_changed)
+        fr_row.addWidget(QtWidgets.QLabel("Start:"))
+        fr_row.addWidget(self._start_spin, 1)
+        fr_row.addWidget(QtWidgets.QLabel("End:"))
+        fr_row.addWidget(self._end_spin, 1)
+        fr_row.addWidget(QtWidgets.QLabel("By:"))
+        fr_row.addWidget(self._step_spin, 1)
+        fr_wrap = QtWidgets.QWidget()
+        fr_wrap.setLayout(fr_row)
+        fr_sec.add_row("Frames", fr_wrap)
+
+        self._pad_spin = QtWidgets.QSpinBox()
+        self._pad_spin.setRange(1, 8)
+        self._pad_spin.setValue(pad)
+        self._pad_spin.setFixedWidth(74)
+        self._pad_spin.valueChanged.connect(self._on_frames_changed)
+        fr_sec.add_row("Frame Padding", self._pad_spin)
+
+        dev_bar = _DeviceSelectorBar()
+        fr_sec.add_row("Compute Device", dev_bar)
+        root.addWidget(fr_sec)
+
+        # Action buttons
+        act_row = QtWidgets.QHBoxLayout()
+        act_row.setSpacing(8)
+        cur_btn = QtWidgets.QPushButton("Render Current Frame (RenderView)")
+        cur_btn.clicked.connect(self._render_current)
+        seq_btn = QtWidgets.QPushButton("Render Sequence to Disk")
+        seq_btn.setProperty("accent", "primary")
+        seq_btn.clicked.connect(self._render_seq)
+        act_row.addWidget(cur_btn, 1)
+        act_row.addWidget(seq_btn, 1)
+        root.addLayout(act_row)
+
+        self._loading = False
+        self._refresh_aov_label()
+        self._update_preview()
+
+    def _browse_dir(self):
+        picked = cmds.fileDialog2(fileMode=3, caption="Select Output Render Directory", startingDirectory=self._dir_edit.text())
+        if picked:
+            self._dir_edit.setText(os.path.normpath(picked[0]))
+
+    def _open_aovs(self):
+        dlg = show_aov_manager_ui()
+        dlg.finished.connect(self._refresh_aov_label)
+
+    def _refresh_aov_label(self):
+        aovs = self._render_mod.get_enabled_aovs()
+        mode = self._render_mod.get_aov_mode()
+        self._aov_info.setText(f"{len(aovs)} pass(es): {', '.join(aovs[:4])}{'...' if len(aovs) > 4 else ''}  ({mode})")
+
+    def _on_prefix_changed(self, text):
+        if not self._loading and cmds.objExists("defaultRenderGlobals"):
+            try:
+                cmds.setAttr("defaultRenderGlobals.imageFilePrefix", text, type="string")
+            except Exception:
+                pass
+        self._update_preview()
+
+    def _on_fmt_changed(self, *_):
+        if not self._loading:
+            self._render_mod.set_output_format(self._fmt_cb.currentData())
+        self._update_preview()
+
+    def _on_cam_changed(self, *_):
+        if not self._loading:
+            sel_cam = self._cam_cb.currentData()
+            for c in cmds.ls(type="camera", long=True) or []:
+                try:
+                    cmds.setAttr(f"{c}.renderable", c == sel_cam)
+                except Exception:
+                    pass
+        self._update_preview()
+
+    def _set_res(self, w, h):
+        self._w_spin.setValue(w)
+        self._h_spin.setValue(h)
+
+    def _on_res_changed(self, *_):
+        if not self._loading and cmds.objExists("defaultResolution"):
+            try:
+                w = self._w_spin.value()
+                h = self._h_spin.value()
+                cmds.setAttr("defaultResolution.width", w)
+                cmds.setAttr("defaultResolution.height", h)
+                cmds.setAttr("defaultResolution.deviceAspectRatio", float(w) / float(max(1, h)))
+            except Exception:
+                pass
+
+    def _on_frames_changed(self, *_):
+        if not self._loading and cmds.objExists("defaultRenderGlobals"):
+            try:
+                cmds.setAttr("defaultRenderGlobals.startFrame", self._start_spin.value())
+                cmds.setAttr("defaultRenderGlobals.endFrame", self._end_spin.value())
+                cmds.setAttr("defaultRenderGlobals.byFrameStep", self._step_spin.value())
+                cmds.setAttr("defaultRenderGlobals.extensionPadding", self._pad_spin.value())
+            except Exception:
+                pass
+        self._update_preview()
+
+    def _update_preview(self):
+        out_dir = self._dir_edit.text().strip() or self._render_mod.get_output_directory()
+        prefix = self._prefix_edit.text().strip() or "cycles_usd_render"
+        ext = self._fmt_cb.currentData() or "exr"
+        cam = self._cam_cb.currentData()
+        s = self._start_spin.value()
+        pad = self._pad_spin.value()
+        sample_path = self._render_mod.build_frame_output_path(
+            out_dir, prefix, s, pad, ext, camera_name=cam, animated=True
+        )
+        self._preview_lbl.setText(sample_path)
+
+    def _render_current(self):
+        self._refresh_aov_label()
+        self._render_mod.render_current_frame(
+            camera=self._cam_cb.currentData(),
+            width=self._w_spin.value(),
+            height=self._h_spin.value(),
+            show_in_renderview=True,
+        )
+
+    def _render_seq(self):
+        self._refresh_aov_label()
+        self._render_mod.render_sequence(
+            start_frame=self._start_spin.value(),
+            end_frame=self._end_spin.value(),
+            by_frame=self._step_spin.value(),
+            camera=self._cam_cb.currentData(),
+            width=self._w_spin.value(),
+            height=self._h_spin.value(),
+            output_dir=self._dir_edit.text().strip() or None,
+            prefix=self._prefix_edit.text().strip() or None,
+            ext=self._fmt_cb.currentData(),
+            padding=self._pad_spin.value(),
+        )
+
+    def closeEvent(self, event):
+        _OPEN_WINDOWS.pop(SEQ_WIN_NAME, None)
+        super().closeEvent(event)
+
+
+def show_render_sequence_ui():
+    """Open the Cycles USD Production Render & Animation Sequence dialog."""
+    _close_existing(SEQ_WIN_NAME)
+    dlg = CyclesRenderSequenceDialog(parent=_maya_main_window())
+    _OPEN_WINDOWS[SEQ_WIN_NAME] = dlg
+    dlg.show()
+    dlg.raise_()
+    return dlg
+
+
+# ---------------------------------------------------------------------------
+# HDRI Dome Light Controls Dialog
+# ---------------------------------------------------------------------------
+
+class CyclesHdriDialog(QtWidgets.QDialog):
+    """Interactive PySide6 controls for UsdLuxDomeLight HDRI & World Light switching."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName(HDRI_WIN_NAME)
+        self.setWindowTitle("Cycles HDRI Dome Light Controls")
+        self.setMinimumWidth(460)
+        self.setStyleSheet(_STUDIO_QSS)
+        self._loading = True
+
+        state = tools.read_hdri_dome_state()
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # World light toggle card
+        world_sec = _CollapsibleSection("Active World Light", collapsed=False)
+        w_row = QtWidgets.QHBoxLayout()
+        w_row.setContentsMargins(0, 0, 0, 0)
+        w_row.setSpacing(6)
+        use_hdri_btn = QtWidgets.QPushButton("Use HDRI Dome Light")
+        use_hdri_btn.clicked.connect(lambda: tools.switch_world_light("hdri"))
+        use_sky_btn = QtWidgets.QPushButton("Use Physical Sky")
+        use_sky_btn.clicked.connect(lambda: tools.switch_world_light("sky"))
+        w_row.addWidget(use_hdri_btn, 1)
+        w_row.addWidget(use_sky_btn, 1)
+        w_wrap = QtWidgets.QWidget()
+        w_wrap.setLayout(w_row)
+        world_sec.add_row("World Source", w_wrap)
+        root.addWidget(world_sec)
+
+        # HDRI parameters card
+        hdri_sec = _CollapsibleSection("HDRI Dome Parameters", collapsed=False)
+
+        file_row = QtWidgets.QHBoxLayout()
+        file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.setSpacing(6)
+        self._file_edit = QtWidgets.QLineEdit(state["file_path"])
+        self._file_edit.setPlaceholderText("Select an .exr or .hdr environment map...")
+        self._file_edit.setStyleSheet("QLineEdit { background: #26282C; color: #EAECEF; border: 1px solid #525761; border-radius: 4px; padding: 4px 6px; }")
+        self._file_edit.editingFinished.connect(self._apply)
+        browse_btn = QtWidgets.QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse_hdri)
+        file_row.addWidget(self._file_edit, 1)
+        file_row.addWidget(browse_btn)
+        file_wrap = QtWidgets.QWidget()
+        file_wrap.setLayout(file_row)
+        hdri_sec.add_row("HDRI Map", file_wrap)
+
+        self._rot_ctrl = _FloatSliderControl(0.0, 360.0, -360.0, 720.0, state["rotation_y"], 1, lambda *_: self._apply(), live_drag=True)
+        hdri_sec.add_row("Rotation Y (deg)", self._rot_ctrl)
+
+        self._exp_ctrl = _FloatSliderControl(-8.0, 8.0, -20.0, 20.0, state["exposure"], 2, lambda *_: self._apply(), live_drag=True)
+        hdri_sec.add_row("Exposure (EV)", self._exp_ctrl)
+
+        self._int_ctrl = _FloatSliderControl(0.0, 5.0, 0.0, 1000.0, state["intensity"], 2, lambda *_: self._apply(), live_drag=True)
+        hdri_sec.add_row("Intensity", self._int_ctrl)
+
+        self._vis_cb = QtWidgets.QCheckBox("Dome Light Visible / Enabled")
+        self._vis_cb.setChecked(bool(state["visible"]))
+        self._vis_cb.toggled.connect(self._apply)
+        hdri_sec.add_row("Enabled", self._vis_cb)
+
+        root.addWidget(hdri_sec)
+        self._loading = False
+
+    def _browse_hdri(self):
+        picked = cmds.fileDialog2(
+            fileMode=1,
+            caption="Select HDRI / EXR Environment Map",
+            fileFilter="HDR Images (*.exr *.hdr *.tx *.png *.jpg);;All Files (*.*)",
+        )
+        if picked:
+            self._file_edit.setText(picked[0])
+            self._apply()
+            tools.switch_world_light("hdri")
+
+    def _apply(self, *_):
+        if self._loading:
+            return
+        tools.update_hdri_dome(
+            file_path=self._file_edit.text().strip(),
+            intensity=self._int_ctrl.value(),
+            exposure=self._exp_ctrl.value(),
+            rotation_y=self._rot_ctrl.value(),
+            visible=self._vis_cb.isChecked(),
+        )
+
+    def closeEvent(self, event):
+        _OPEN_WINDOWS.pop(HDRI_WIN_NAME, None)
+        super().closeEvent(event)
+
+
+def show_hdri_ui():
+    """Open the Cycles HDRI Dome Light Controls dialog."""
+    _close_existing(HDRI_WIN_NAME)
+    dlg = CyclesHdriDialog(parent=_maya_main_window())
+    _OPEN_WINDOWS[HDRI_WIN_NAME] = dlg
     dlg.show()
     dlg.raise_()
     return dlg
@@ -1125,26 +1731,48 @@ def install_menu():
         command=lambda *_: tools.activate_viewport2(),
     )
 
-    cmds.menuItem(divider=True, dividerLabel="Controls && Output")
+    cmds.menuItem(divider=True, dividerLabel="Production Render (Cycles USD)")
+    cmds.menuItem(
+        label="Render Current Frame (RenderView)",
+        annotation="Render current frame offscreen at Render Settings resolution and camera into Maya RenderView",
+        command=lambda *_: __import__("cycles_maya_render").render_current_frame(),
+    )
+    cmds.menuItem(
+        label="Render Sequence / Animation...",
+        annotation="Configure output filename, frame range, camera, resolution, and render sequence to disk",
+        command=lambda *_: show_render_sequence_ui(),
+    )
+    cmds.menuItem(
+        label="AOV Manager (Multi-Layer EXR)...",
+        annotation="Enable/disable Cycles AOV passes and choose Multi-Layer OpenEXR or Separate Files",
+        command=lambda *_: show_aov_manager_ui(),
+    )
+    cmds.menuItem(
+        label="Maya Render Settings (Cycles USD)...",
+        annotation="Select Cycles USD as current renderer and open Maya's native Render Settings window",
+        command=lambda *_: _open_maya_rs(),
+    )
+
+    cmds.menuItem(divider=True, dividerLabel="Viewport && Live Controls")
     cmds.menuItem(
         label="Live Render Monitor && AOV Bar...",
         annotation="Open floating Cycles progress bar, stats HUD, AOV switcher, and snapshot controls",
         command=lambda *_: show_monitor_ui(),
     )
     cmds.menuItem(
-        label="Cycles Render Settings...",
+        label="Cycles USD Render Settings...",
         annotation="Open Cycles Sampling, Denoising, Light Paths, and Clamping controls",
         command=lambda *_: show_render_settings_ui(),
     )
     cmds.menuItem(
-        label="Physical Sky && Sun Controls...",
-        annotation="Open Cycles Physical Sky, Atmosphere, and Compute Device panel",
-        command=lambda *_: show_sky_ui(),
-    )
-    cmds.menuItem(
-        label="Save Snapshot (EXR / PNG)...",
+        label="Save Viewport Snapshot (EXR / PNG)...",
         annotation="Save current Cycles viewport buffer directly to 32-bit EXR or 8-bit PNG/JPG",
         command=lambda *_: tools.save_snapshot(),
+    )
+    cmds.menuItem(
+        label="Export Enabled AOVs from Viewport...",
+        annotation="Export all enabled AOVs from the active viewport as Multi-Layer EXR or Separate Files",
+        command=lambda *_: tools.export_viewport_aovs(),
     )
     cmds.menuItem(
         label="Pause / Resume Render",
@@ -1168,14 +1796,19 @@ def install_menu():
 
     cmds.menuItem(divider=True, dividerLabel="Lights")
     cmds.menuItem(
-        label="Physical Sky (Nishita)",
+        label="Physical Sky && Sun Controls...",
         annotation="Find or create CyclesPhysicalSky UsdLuxDomeLight and open controls",
         command=lambda *_: show_sky_ui(),
     )
     cmds.menuItem(
+        label="HDRI Dome Light Controls...",
+        annotation="Manage HDRI map, Y rotation, exposure, intensity, and switch between HDRI and Physical Sky",
+        command=lambda *_: show_hdri_ui(),
+    )
+    cmds.menuItem(
         label="Create HDRI Dome Light...",
         annotation="Browse for an EXR/HDR image and create a UsdLuxDomeLight",
-        command=lambda *_: tools.create_hdri_dome_light(),
+        command=lambda *_: (tools.create_hdri_dome_light(), show_hdri_ui()),
     )
     cmds.menuItem(
         label="Create Area Light (USD RectLight)",
@@ -1222,6 +1855,24 @@ SHELF_BUTTONS = [
         "Toggle active viewport between Hydra Cycles and Viewport 2.0",
         "cycles_toggle.png",
         "import cycles_maya_tools; cycles_maya_tools.toggle_cycles_viewport()",
+    ),
+    (
+        "Render",
+        "Render Current Frame offscreen with Cycles USD into Maya RenderView",
+        "cycles_renderview.png",
+        "import cycles_maya_render; cycles_maya_render.render_current_frame()",
+    ),
+    (
+        "Sequence",
+        "Open Cycles USD Production Render & Animation Sequence dialog",
+        "cycles_sequence.png",
+        "import cycles_maya_ui; cycles_maya_ui.show_render_sequence_ui()",
+    ),
+    (
+        "AOVs",
+        "Open Cycles USD AOV Manager (Multi-Layer EXR / Separate Files)",
+        "cycles_aovs.png",
+        "import cycles_maya_ui; cycles_maya_ui.show_aov_manager_ui()",
     ),
     (
         "Monitor",

@@ -3,4 +3,5 @@ PXR_PLUGINPATH_NAME +:= hydra
 PATH +:= hydra
 PYTHONPATH +:= scripts
 XBMLANGPATH +:= icons
+MAYA_RENDER_DESC_PATH +:= renderDesc
 CYCLES_DEVICE = OPTIX

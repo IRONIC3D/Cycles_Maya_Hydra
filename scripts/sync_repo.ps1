@@ -14,13 +14,18 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($ToInstall) {
     $dst = Join-Path $root "install_maya2027\scripts"
     $dstIcons = Join-Path $root "install_maya2027\icons"
+    $dstDesc = Join-Path $root "install_maya2027\renderDesc"
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
+    New-Item -ItemType Directory -Force -Path $dstDesc | Out-Null
     Copy-Item -Force (Join-Path $root "maya\scripts\*.py") $dst
     if (Test-Path (Join-Path $root "maya\icons\*.png")) {
         Copy-Item -Force (Join-Path $root "maya\icons\*.png") $dstIcons
     }
-    Write-Host "Synced maya/scripts/*.py and maya/icons/*.png -> install_maya2027/"
+    if (Test-Path (Join-Path $root "maya\renderDesc\*.xml")) {
+        Copy-Item -Force (Join-Path $root "maya\renderDesc\*.xml") $dstDesc
+    }
+    Write-Host "Synced maya/scripts, icons, renderDesc -> install_maya2027/"
     exit 0
 }
 
@@ -40,10 +45,14 @@ Copy-Item -Force (Join-Path $root "cycles\src\cmake\Modules\FindUSDMaya.cmake") 
 # 3. Sync Maya scripts, icons & Hydra plugin manifests
 New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\scripts") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\icons") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\renderDesc") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $root "maya\hydra\hdCycles\resources") | Out-Null
 Copy-Item -Force (Join-Path $root "install_maya2027\scripts\*.py") (Join-Path $root "maya\scripts\")
 if (Test-Path (Join-Path $root "install_maya2027\icons\*.png")) {
     Copy-Item -Force (Join-Path $root "install_maya2027\icons\*.png") (Join-Path $root "maya\icons\")
+}
+if (Test-Path (Join-Path $root "install_maya2027\renderDesc\*.xml")) {
+    Copy-Item -Force (Join-Path $root "install_maya2027\renderDesc\*.xml") (Join-Path $root "maya\renderDesc\")
 }
 Copy-Item -Force (Join-Path $root "install_maya2027\hydra\plugInfo.json") (Join-Path $root "maya\hydra\plugInfo.json")
 Copy-Item -Force (Join-Path $root "install_maya2027\hydra\hdCycles\resources\plugInfo.json") (Join-Path $root "maya\hydra\hdCycles\resources\plugInfo.json")

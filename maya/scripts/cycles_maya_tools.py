@@ -640,6 +640,203 @@ def save_snapshot(file_path=None):
     return None
 
 
+def export_viewport_aovs(file_path=None, mode=None):
+    """Export all enabled AOVs from the active Cycles viewport (Multi-Layer EXR or Separate Files)."""
+    import cycles_maya_render as render_mod
+
+    ensure_render_globals()
+    enabled = render_mod.get_enabled_aovs()
+    aov_mode = mode or render_mod.get_aov_mode()
+    set_render_setting("cycles:enabled_aovs", ",".join(enabled), refresh=False)
+
+    if not file_path:
+        picked = cmds.fileDialog2(
+            fileMode=0,
+            caption=f"Export Cycles AOVs ({len(enabled)} passes, {aov_mode})",
+            fileFilter=(
+                "OpenEXR 32-bit Linear (*.exr);;"
+                "PNG 8-bit sRGB (*.png);;"
+                "TIFF 8-bit sRGB (*.tif);;"
+                "JPEG 8-bit sRGB (*.jpg)"
+            ),
+            okCaption="Export AOVs",
+        )
+        if not picked:
+            return None
+        file_path = picked[0]
+
+    file_path = os.path.normpath(file_path)
+    if not os.path.splitext(file_path)[1]:
+        file_path += ".exr"
+
+    spec = f"{file_path}|{aov_mode}"
+    ok = set_render_setting("cycles:export_aovs", spec, refresh=False)
+    set_render_setting("cycles:export_aovs", "", refresh=False)
+
+    if ok and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
+        size_mb = os.path.getsize(file_path) / (1024.0 * 1024.0)
+        base = os.path.basename(file_path)
+        cmds.inViewMessage(
+            amg=f"Exported {len(enabled)} Cycles AOVs ({aov_mode}): <hl>{base}</hl> ({size_mb:.2f} MB)",
+            pos="topCenter",
+            fade=True,
+        )
+        print(f"[hdCycles] Exported AOVs ({aov_mode}, {enabled}): {file_path} ({size_mb:.2f} MB)")
+        return file_path
+
+    cmds.warning(
+        "[hdCycles] AOV export did not write. Activate Hydra Cycles in a viewport, "
+        "let at least 1 sample render, and try again."
+    )
+    return None
+
+
+# --- HDRI DomeLight discovery & World Light switching ---
+
+def find_hdri_dome_light():
+    """Find an existing non-sky UsdLuxDomeLight across all active USD stages.
+
+    Returns (stage_proxy, stage, prim_path) or (None, None, None).
+    """
+    import mayaUsd.ufe
+    from pxr import UsdLux
+
+    for proxy in cmds.ls(type="mayaUsdProxyShape", long=True) or []:
+        try:
+            stage = mayaUsd.ufe.getStage(proxy)
+        except Exception:
+            stage = None
+        if not stage:
+            continue
+        for prim in stage.Traverse():
+            if not prim.IsA(UsdLux.DomeLight):
+                continue
+            dome = UsdLux.DomeLight(prim)
+            tf = dome.GetTextureFileAttr().Get()
+            uri = (tf.path or tf.resolvedPath) if tf else ""
+            if uri.startswith("cycles:sky?") or prim.GetName() == "CyclesPhysicalSky":
+                continue
+            return proxy, stage, str(prim.GetPath())
+    return None, None, None
+
+
+def read_hdri_dome_state():
+    """Read current HDRI DomeLight attributes without modifying the stage."""
+    from pxr import UsdLux, UsdGeom, Gf
+
+    proxy, stage, prim_path = find_hdri_dome_light()
+    state = {
+        "stage_proxy": proxy,
+        "prim_path": prim_path,
+        "file_path": "",
+        "intensity": 1.0,
+        "exposure": 0.0,
+        "rotation_y": 0.0,
+        "color": (1.0, 1.0, 1.0),
+        "visible": True,
+    }
+    if not stage or not prim_path:
+        return state
+
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        return state
+
+    dome = UsdLux.DomeLight(prim)
+    tf = dome.GetTextureFileAttr().Get()
+    if tf:
+        state["file_path"] = tf.path or tf.resolvedPath or ""
+    iv = dome.GetIntensityAttr().Get()
+    if iv is not None:
+        state["intensity"] = float(iv)
+    ev = dome.GetExposureAttr().Get()
+    if ev is not None:
+        state["exposure"] = float(ev)
+    cv = dome.GetColorAttr().Get()
+    if cv is not None:
+        state["color"] = (float(cv[0]), float(cv[1]), float(cv[2]))
+
+    img = UsdGeom.Imageable(prim)
+    vis = img.GetVisibilityAttr().Get()
+    state["visible"] = (vis != UsdGeom.Tokens.invisible)
+
+    xf = UsdGeom.Xformable(prim)
+    for op in xf.GetOrderedXformOps():
+        if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+            val = op.Get()
+            if val is not None:
+                state["rotation_y"] = float(val)
+        elif op.GetOpType() == UsdGeom.XformOp.TypeRotateXYZ:
+            val = op.Get()
+            if val is not None:
+                state["rotation_y"] = float(val[1])
+    return state
+
+
+def update_hdri_dome(file_path=None, intensity=None, exposure=None, rotation_y=None, color=None, visible=None):
+    """Create or update an HDRI UsdLuxDomeLight live without resetting untouched fields."""
+    from pxr import UsdLux, UsdGeom, Sdf, Gf
+
+    proxy, stage, prim_path = find_hdri_dome_light()
+    if not stage or not prim_path:
+        proxy, stage = _find_stage_and_sky(create_stage=True)
+        prim_path = _unique_prim_path(stage, "/CyclesHDRIDome")
+        dome = UsdLux.DomeLight.Define(stage, prim_path)
+    else:
+        dome = UsdLux.DomeLight(stage.GetPrimAtPath(prim_path))
+
+    prim = dome.GetPrim()
+    if file_path is not None:
+        dome.CreateTextureFileAttr().Set(Sdf.AssetPath(str(file_path)))
+    if intensity is not None:
+        dome.CreateIntensityAttr().Set(float(intensity))
+    if exposure is not None:
+        dome.CreateExposureAttr().Set(float(exposure))
+    if color is not None:
+        dome.CreateColorAttr().Set(Gf.Vec3f(float(color[0]), float(color[1]), float(color[2])))
+    if visible is not None:
+        img = UsdGeom.Imageable(prim)
+        img.CreateVisibilityAttr().Set(UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible)
+    if rotation_y is not None:
+        xf = UsdGeom.Xformable(prim)
+        rot_op = None
+        for op in xf.GetOrderedXformOps():
+            if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                rot_op = op
+                break
+        if rot_op is None:
+            rot_op = xf.AddRotateYOp()
+        rot_op.Set(float(rotation_y))
+
+    return proxy, stage, prim_path
+
+
+def switch_world_light(mode="hdri"):
+    """Toggle visibility between Physical Sky and HDRI DomeLight so Cycles renders the chosen world."""
+    from pxr import UsdGeom
+
+    use_hdri = (str(mode).lower() == "hdri")
+    _, sky_stage, sky_path = find_existing_physical_sky()
+    _, hdri_stage, hdri_path = find_hdri_dome_light()
+
+    if sky_stage and sky_path:
+        sky_prim = sky_stage.GetPrimAtPath(sky_path)
+        if sky_prim and sky_prim.IsValid():
+            UsdGeom.Imageable(sky_prim).CreateVisibilityAttr().Set(
+                UsdGeom.Tokens.invisible if use_hdri else UsdGeom.Tokens.inherited
+            )
+    if hdri_stage and hdri_path:
+        hdri_prim = hdri_stage.GetPrimAtPath(hdri_path)
+        if hdri_prim and hdri_prim.IsValid():
+            UsdGeom.Imageable(hdri_prim).CreateVisibilityAttr().Set(
+                UsdGeom.Tokens.inherited if use_hdri else UsdGeom.Tokens.invisible
+            )
+
+    label = "HDRI Dome Light" if use_hdri else "Physical Sky"
+    cmds.inViewMessage(amg=f"Cycles World Light: <hl>{label}</hl>", pos="topCenter", fade=True)
+    return True
+
+
 def get_stats_file_path():
     """Return path to the live stats JSON written by hdCycles."""
     return os.path.join(tempfile.gettempdir(), "hdcycles_stats.json")
