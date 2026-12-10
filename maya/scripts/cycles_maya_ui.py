@@ -919,8 +919,12 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
             return ctrl
 
         def _add_float(sec, label, key, vmin, vmax, fmax, default, dec=3):
+            raw_val = float(_get(key, default))
+            # Cycles initializes some distances (like ao_distance) to FLT_MAX (~3.4e38)
+            if raw_val > fmax or raw_val < 0.0:
+                raw_val = float(default)
             ctrl = _FloatSliderControl(
-                vmin, vmax, 0.0, fmax, float(_get(key, default)), dec,
+                vmin, vmax, 0.0, fmax, raw_val, dec,
                 on_change=lambda v, k=key: tools.set_render_setting(k, float(v)),
                 live_drag=False,
             )
@@ -950,7 +954,7 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
             return combo
 
         # --- 1. Device, Viewport & AOV Output ---
-        dev_sec = _CollapsibleSection("Compute Device, Viewport & AOV Output", collapsed=False)
+        dev_sec = _CollapsibleSection("Compute Device, Viewport && AOV Output", collapsed=False)
         dev_sec.add_row("Compute Device", _DeviceSelectorBar())
 
         vp_row = QtWidgets.QHBoxLayout()
@@ -1021,7 +1025,7 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
 
         # --- 3. Denoising ---
         den_sec = _CollapsibleSection("Denoising", collapsed=False)
-        _add_bool(den_sec, "Use Denoiser", "Enable viewport & final denoising", "cycles:integrator:use_denoise", False)
+        _add_bool(den_sec, "Use Denoiser", "Enable viewport && final denoising", "cycles:integrator:use_denoise", False)
         _add_combo(den_sec, "Denoiser Type", "cycles:integrator:denoiser_type", DENOISER_TYPES, 4)
         _add_bool(den_sec, "GPU Acceleration", "Run denoiser on GPU when available", "cycles:integrator:denoise_use_gpu", True)
         _add_int(den_sec, "Start Sample", "cycles:integrator:denoise_start_sample", 0, 64, 1024, 0)
@@ -1040,7 +1044,7 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         body.addWidget(lp_sec)
 
         # --- 5. Clamping & Caustics ---
-        cl_sec = _CollapsibleSection("Clamping & Caustics", collapsed=True)
+        cl_sec = _CollapsibleSection("Clamping && Caustics", collapsed=True)
         _add_float(cl_sec, "Direct Light Clamp", "cycles:integrator:sample_clamp_direct", 0.0, 50.0, 1000.0, 0.0, dec=2)
         _add_float(cl_sec, "Indirect Light Clamp", "cycles:integrator:sample_clamp_indirect", 0.0, 50.0, 1000.0, 10.0, dec=2)
         _add_float(cl_sec, "Filter Glossy", "cycles:integrator:filter_glossy", 0.0, 10.0, 100.0, 1.0, dec=2)
@@ -1048,7 +1052,22 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         _add_bool(cl_sec, "Refractive Caustics", "Enable refractive caustic paths", "cycles:integrator:caustics_refractive", True)
         body.addWidget(cl_sec)
 
-        # --- 6. Fast GI / Ambient Occlusion ---
+        # --- 6. Volumes ---
+        vol_sec = _CollapsibleSection("Volumes", collapsed=True)
+        _add_float(vol_sec, "Step Rate", "cycles:integrator:volume_step_rate", 0.1, 10.0, 100.0, 1.0, dec=2)
+        _add_int(vol_sec, "Max Steps", "cycles:integrator:volume_max_steps", 1, 2048, 65536, 1024)
+        _add_bool(vol_sec, "Biased Ray Marching", "Use biased volume ray marching", "cycles:integrator:volume_ray_marching", False)
+        body.addWidget(vol_sec)
+
+        # --- 7. Path Guiding ---
+        pg_sec = _CollapsibleSection("Path Guiding (CPU)", collapsed=True)
+        _add_bool(pg_sec, "Use Path Guiding", "Enable OpenPGL path guiding", "cycles:integrator:use_guiding", False)
+        _add_bool(pg_sec, "Surface Guiding", "Guide glossy && diffuse surface paths", "cycles:integrator:use_surface_guiding", True)
+        _add_bool(pg_sec, "Volume Guiding", "Guide volumetric scattering paths", "cycles:integrator:use_volume_guiding", True)
+        _add_int(pg_sec, "Training Samples", "cycles:integrator:guiding_training_samples", 1, 512, 4096, 128)
+        body.addWidget(pg_sec)
+
+        # --- 8. Fast GI / Ambient Occlusion ---
         gi_sec = _CollapsibleSection("Fast GI / Ambient Occlusion", collapsed=True)
         _add_int(gi_sec, "AO Bounces", "cycles:integrator:ao_bounces", 0, 16, 64, 0)
         _add_float(gi_sec, "AO Factor", "cycles:integrator:ao_factor", 0.0, 1.0, 10.0, 0.0, dec=2)
@@ -1062,10 +1081,7 @@ class CyclesRenderSettingsDialog(QtWidgets.QDialog):
         footer.setSpacing(8)
         ref_btn = QtWidgets.QPushButton("Refresh Values")
         ref_btn.clicked.connect(lambda: show_render_settings_ui())
-        nat_btn = QtWidgets.QPushButton("Native Hydra Options...")
-        nat_btn.clicked.connect(lambda: tools.open_native_hydra_options())
-        footer.addWidget(ref_btn, 1)
-        footer.addWidget(nat_btn, 1)
+        footer.addWidget(ref_btn)
         outer.addLayout(footer)
 
     def closeEvent(self, event):
@@ -1149,12 +1165,6 @@ def install_menu():
             command=lambda *_, k=key: tools.set_display_pass(k),
         )
     cmds.setParent(menu, menu=True)
-
-    cmds.menuItem(
-        label="Native Hydra Cycles Options...",
-        annotation="Open Maya's built-in Hydra Cycles options window",
-        command=lambda *_: tools.open_native_hydra_options(),
-    )
 
     cmds.menuItem(divider=True, dividerLabel="Lights")
     cmds.menuItem(
